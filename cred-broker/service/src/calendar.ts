@@ -139,6 +139,13 @@ export function patchTime(t: EventTime, timeZone: string): calendar_v3.Schema$Ev
     return { date: null, dateTime: t.dateTime ?? null, timeZone: t.timeZone ?? timeZone };
 }
 
+// Start/end for a new event. Timed events always get a timeZone, also when
+// given with an explicit offset: Google rejects recurring events without one.
+export function insertTime(t: EventTime, timeZone: string): calendar_v3.Schema$EventDateTime {
+    if (t.date !== undefined) return { date: t.date };
+    return { dateTime: t.dateTime ?? null, timeZone: t.timeZone ?? timeZone };
+}
+
 // Refuses to modify events that have guests (see the header comment).
 export function assertNoGuests(event: calendar_v3.Schema$Event): void {
     if ((event.attendees?.length ?? 0) > 0) {
@@ -246,8 +253,8 @@ export class CalendarService {
         const times = resolveTimes(f.start, f.end, this.timeZone);
         const event: calendar_v3.Schema$Event = {
             summary: f.title,
-            start: times.start,
-            end: times.end,
+            start: insertTime(times.start, this.timeZone),
+            end: insertTime(times.end, this.timeZone),
             // Tag so humans (and a future, stricter policy) can tell which
             // events the agent created.
             extendedProperties: { private: { createdBy: "openclaw-broker" } },

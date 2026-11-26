@@ -24,8 +24,9 @@ API keys. All it can do is call the broker's few tools, within the broker's
 limits:
 
 - **Model calls:** only `POST /v1/messages` with Sonnet/Haiku models. Anthropic
-  server-side tools (web fetch, code execution, MCP connector) are refused, and
-  the Anthropic workspace has a hard monthly spend limit.
+  server-side tools (web fetch, code execution, MCP connector), URL image and
+  document sources, unknown request fields and unknown `anthropic-beta` flags
+  are refused, and the Anthropic workspace has a hard monthly spend limit.
 - **Calendar:** read the shared calendars and write only the family calendar.
   There is no attendees field, and every write uses `sendUpdates=none`, so the
   agent can't make Google email anyone. Writes are capped at 30 per hour.

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkRequest, modelAllowed, SseUsageScanner, usageFromJson } from "./anthropic.ts";
+import { checkRequest, filterBetas, modelAllowed, SseUsageScanner, usageFromJson } from "./anthropic.ts";
 
 const GLOBS = ["claude-sonnet-*", "claude-haiku-*"];
 
@@ -78,6 +78,8 @@ test("checkRequest denies other endpoints, models and server-side tools", () => 
         ["/v1/messages", { ...base, tools: [{ type: "code_execution_20250825", name: "code" }] }, 403],
         ["/v1/messages", { ...base, mcp_servers: [{ type: "url", url: "https://evil.example" }] }, 403],
         ["/v1/messages", { ...base, container: "c1" }, 403],
+        // Unknown top-level fields are denied, not ignored.
+        ["/v1/messages", { ...base, some_future_feature: { url: "https://evil.example" } }, 403],
         // URL sources make Anthropic fetch the URL: an exfiltration channel.
         [
             "/v1/messages",
@@ -126,6 +128,35 @@ test("checkRequest denies other endpoints, models and server-side tools", () => 
         assert.ok(!verdict.ok, JSON.stringify(body));
         assert.equal(verdict.status, status, JSON.stringify(body));
     }
+});
+
+test("checkRequest allows the usual top-level fields", () => {
+    const body = {
+        model: "claude-sonnet-4-5",
+        messages: [],
+        system: "s",
+        max_tokens: 100,
+        metadata: { user_id: "u" },
+        stop_sequences: ["x"],
+        stream: true,
+        temperature: 0.5,
+        top_p: 0.9,
+        top_k: 5,
+        tools: [],
+        tool_choice: { type: "auto" },
+        thinking: { type: "enabled", budget_tokens: 1024 },
+        service_tier: "auto",
+    };
+    assert.deepEqual(checkRequest("/v1/messages", body, GLOBS), { ok: true, model: "claude-sonnet-4-5" });
+});
+
+test("filterBetas keeps allowlisted flags only", () => {
+    const allowed = ["prompt-caching-2024-07-31", "interleaved-thinking-2025-05-14"];
+    assert.deepEqual(
+        filterBetas("prompt-caching-2024-07-31, web-fetch-2025-09-10,interleaved-thinking-2025-05-14,", allowed),
+        { kept: ["prompt-caching-2024-07-31", "interleaved-thinking-2025-05-14"], dropped: ["web-fetch-2025-09-10"] },
+    );
+    assert.deepEqual(filterBetas(undefined, allowed), { kept: [], dropped: [] });
 });
 
 test("SseUsageScanner collects usage across chunk boundaries", () => {

@@ -32,6 +32,7 @@ function main(): void {
             upstream: config.anthropic.upstream,
             apiKey: secrets.anthropicApiKey,
             allowedModels: config.anthropic.allowedModels,
+            allowedBetas: config.anthropic.allowedBetas,
             maxRequestBytes: config.anthropic.maxRequestBytes,
         },
         anthropicClientToken: secrets.anthropicClientToken,

@@ -8,6 +8,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { DEFAULT_ALLOWED_BETAS } from "./anthropic.ts";
 
 const calendarSchema = z.object({
     // Short, stable handle the agent uses instead of the raw calendar ID
@@ -31,6 +32,12 @@ export const configSchema = z
                     .array(z.string().min(1))
                     .min(1)
                     .default(["claude-sonnet-*", "claude-haiku-*"]),
+                // Exact `anthropic-beta` flags passed through; others are
+                // dropped. Only add flags that don't make Anthropic fetch or
+                // run anything (see anthropic.ts).
+                allowedBetas: z
+                    .array(z.string().regex(/^[a-z0-9-]+$/))
+                    .default([...DEFAULT_ALLOWED_BETAS]),
                 maxRequestBytes: z
                     .number()
                     .int()

@@ -8,6 +8,10 @@
 // Policy (deny by default):
 //   - Only POST /v1/messages and /v1/messages/count_tokens.
 //   - `model` must match an allowlisted glob.
+//   - Only allowlisted top-level request fields. A new API feature that makes
+//     Anthropic reach the network (like `mcp_servers` or `container`) arrives
+//     as a new field, so it stays blocked until someone reviews and adds it.
+//   - `anthropic-beta` values outside the allowlist are dropped (and logged).
 //   - No Anthropic server-side tools (web_fetch, web_search, code_execution,
 //     computer use, ...) and no `mcp_servers` / `container`: those would let a
 //     request reach the internet from Anthropic's side, bypassing OpenClaw's
@@ -16,6 +20,9 @@
 //     type, and image/document sources must be inline. A `{"type":"url"}`
 //     source makes Anthropic fetch that URL, which is an exfiltration channel
 //     (e.g. https://attacker.example/?q=<private data>).
+//   - The body sent upstream is re-serialized from the parsed, checked body,
+//     never the raw bytes, so a parser difference (e.g. duplicate keys) can't
+//     smuggle anything past the checks.
 
 import { once } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -25,7 +32,55 @@ export const ALLOWED_PATHS = new Set(["/v1/messages", "/v1/messages/count_tokens
 
 // Request headers forwarded upstream. Everything else (including the client's
 // own credentials) is dropped.
-const FORWARD_REQUEST_HEADERS = ["anthropic-version", "anthropic-beta", "content-type", "accept"];
+// `anthropic-beta` is handled separately (filtered against an allowlist).
+const FORWARD_REQUEST_HEADERS = ["anthropic-version", "content-type", "accept"];
+
+// Top-level request fields a client may send. Everything else (mcp_servers,
+// container, future features) is rejected.
+export const ALLOWED_TOP_LEVEL_FIELDS = new Set([
+    "model",
+    "messages",
+    "system",
+    "max_tokens",
+    "metadata",
+    "stop_sequences",
+    "stream",
+    "temperature",
+    "top_p",
+    "top_k",
+    "tools",
+    "tool_choice",
+    "thinking",
+    "service_tier",
+]);
+
+// Beta flags that only change model behaviour or limits, not what Anthropic
+// fetches or runs. Not here on purpose: web-fetch, code-execution, mcp-client,
+// files-api, computer-use, skills.
+export const DEFAULT_ALLOWED_BETAS = [
+    "prompt-caching-2024-07-31",
+    "extended-cache-ttl-2025-04-11",
+    "interleaved-thinking-2025-05-14",
+    "fine-grained-tool-streaming-2025-05-14",
+    "token-efficient-tools-2025-02-19",
+    "output-128k-2025-02-19",
+    "context-1m-2025-08-07",
+];
+
+// Splits an `anthropic-beta` header into allowed and dropped flags.
+export function filterBetas(
+    header: string | undefined,
+    allowed: readonly string[],
+): { kept: string[]; dropped: string[] } {
+    const kept: string[] = [];
+    const dropped: string[] = [];
+    for (const flag of (header ?? "").split(",")) {
+        const f = flag.trim();
+        if (f === "") continue;
+        (allowed.includes(f) ? kept : dropped).push(f);
+    }
+    return { kept, dropped };
+}
 
 export type PolicyResult = { ok: true; model: string } | { ok: false; status: number; message: string };
 
@@ -130,8 +185,8 @@ export function checkRequest(path: string, body: unknown, allowedModels: readonl
     if (!modelAllowed(model, allowedModels)) {
         return { ok: false, status: 403, message: `model not allowed by broker: ${model}` };
     }
-    for (const field of ["mcp_servers", "container"]) {
-        if (body[field] !== undefined) {
+    for (const field of Object.keys(body)) {
+        if (!ALLOWED_TOP_LEVEL_FIELDS.has(field)) {
             return { ok: false, status: 403, message: `field not allowed by broker: ${field}` };
         }
     }
@@ -257,6 +312,7 @@ export interface AnthropicProxyOptions {
     upstream: string;
     apiKey: string;
     allowedModels: readonly string[];
+    allowedBetas: readonly string[];
     maxRequestBytes: number;
     fetchImpl?: typeof fetch;
 }
@@ -315,6 +371,12 @@ export async function proxyAnthropic(
         const value = req.headers[name];
         if (typeof value === "string") headers.set(name, value);
     }
+    const rawBeta = req.headers["anthropic-beta"];
+    const betas = filterBetas(Array.isArray(rawBeta) ? rawBeta.join(",") : rawBeta, opts.allowedBetas);
+    if (betas.kept.length > 0) headers.set("anthropic-beta", betas.kept.join(","));
+    if (betas.dropped.length > 0) {
+        log("anthropic.beta_dropped", { path, model: verdict.model, betas: betas.dropped.join(",") });
+    }
     if (!headers.has("anthropic-version")) headers.set("anthropic-version", "2023-06-01");
     headers.set("content-type", "application/json");
     headers.set("x-api-key", opts.apiKey);
@@ -331,7 +393,8 @@ export async function proxyAnthropic(
         upstream = await fetchImpl(new URL(path, opts.upstream), {
             method: "POST",
             headers,
-            body: raw,
+            // The checked object, not `raw`: see the policy note at the top.
+            body: JSON.stringify(body),
             signal: abort.signal,
         });
     } catch (err) {

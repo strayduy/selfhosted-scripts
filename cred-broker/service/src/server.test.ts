@@ -62,6 +62,7 @@ before(async () => {
             upstream: upstreamUrl,
             apiKey: REAL_KEY,
             allowedModels: ["claude-sonnet-*"],
+            allowedBetas: ["prompt-caching-2024-07-31"],
             maxRequestBytes: 1024 * 1024,
         },
         anthropicClientToken: ANTHROPIC_TOKEN,
@@ -160,6 +161,7 @@ test("Anthropic proxy swaps the key, filters headers and streams", async () => {
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
             cookie: "should-not-forward",
+            "anthropic-beta": "prompt-caching-2024-07-31,web-fetch-2025-09-10",
         },
         body: JSON.stringify({ model: "claude-sonnet-4-5", stream: true, messages: [] }),
     });
@@ -173,6 +175,25 @@ test("Anthropic proxy swaps the key, filters headers and streams", async () => {
     assert.equal(seen.headers["x-api-key"], REAL_KEY);
     assert.equal(seen.headers.cookie, undefined);
     assert.equal(seen.headers.authorization, undefined);
+    assert.equal(seen.headers["anthropic-beta"], "prompt-caching-2024-07-31");
+});
+
+test("Anthropic proxy forwards the checked body, not the raw bytes", async () => {
+    // Duplicate keys: JSON.parse keeps the last one. An upstream parser that
+    // kept the first would see the server-side tool if we forwarded raw bytes.
+    const raw =
+        '{"model":"claude-sonnet-4-5","messages":[],' +
+        '"tools":[{"type":"web_fetch_20250910","name":"web_fetch"}],"tools":[]}';
+    const res = await fetch(`${base}/anthropic/v1/messages`, {
+        method: "POST",
+        headers: { "x-api-key": ANTHROPIC_TOKEN, "content-type": "application/json" },
+        body: raw,
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+    const seen = upstreamSeen.at(-1);
+    assert.equal(seen?.body, '{"model":"claude-sonnet-4-5","messages":[],"tools":[]}');
+    assert.equal(seen.headers["anthropic-beta"], undefined);
 });
 
 test("Anthropic proxy enforces policy before contacting upstream", async () => {

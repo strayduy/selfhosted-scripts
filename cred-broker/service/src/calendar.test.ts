@@ -35,6 +35,20 @@ test("createEvent writes only to writable calendars and never adds guests", asyn
     assert.equal(call.event?.attendees, undefined);
     assert.deepEqual(call.event?.start, { dateTime: "2026-12-03T18:00:00", timeZone: TZ });
 
+    // Explicit offsets still get a zone: Google needs one for recurrences.
+    await svc.createEvent("family", {
+        title: "Yoga",
+        start: "2026-12-03T18:00-05:00",
+        end: "2026-12-03T19:00-05:00",
+        recurrence: ["RRULE:FREQ=WEEKLY;COUNT=4"],
+    });
+    const recurring = backend.calls.at(-1);
+    assert.deepEqual(recurring?.event?.start, { dateTime: "2026-12-03T18:00:00-05:00", timeZone: TZ });
+    assert.deepEqual(recurring.event.end, { dateTime: "2026-12-03T19:00:00-05:00", timeZone: TZ });
+
+    await svc.createEvent("family", { title: "Holiday", start: "2026-12-24" });
+    assert.deepEqual(backend.calls.at(-1)?.event?.start, { date: "2026-12-24" });
+
     await assert.rejects(svc.createEvent("alex", { title: "x", start: "2026-12-03" }), /read-only/);
     await assert.rejects(svc.createEvent("nope", { title: "x", start: "2026-12-03" }), /unknown calendar/);
 });

@@ -201,6 +201,20 @@ preflight() {
         || error "Tailscale is not running (state: ${state:-unknown}). Run finalize_tailscale.sh."
 }
 
+# Create private (0700) directories as the openclaw user.
+#
+# ~/.openclaw and ~/backup-staging are mounted read-write into the container,
+# so anything inside them may be a symlink planted by a compromised Gateway.
+# Root must not chown/chmod there: `install -d -o` follows a symlink to an
+# existing directory and would hand e.g. /etc to openclaw. As the user, a
+# planted link can only reach what the user could already change.
+#
+# Usage: user_private_dirs <dir>...
+user_private_dirs() {
+    run_as_user "$OC_USER" mkdir -p "$@"
+    run_as_user "$OC_USER" chmod 700 "$@"
+}
+
 magicdns_name() {
     tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // "" | rtrimstr(".")'
 }
@@ -271,22 +285,27 @@ csv_add() {
 
 # ── .env (secrets) ────────────────────────────────────────────────────────────
 
+# Print the .env file, read as the openclaw user. It lives in the
+# container-writable state dir, so it may be a planted symlink; read as root,
+# a link to e.g. /etc/shadow would be copied into the new .env by env_set.
+env_read() {
+    run_as_user "$OC_USER" cat "$OC_ENV_FILE" 2>/dev/null || true
+}
+
 env_get() {
     local key="$1" line
-    [[ -f "$OC_ENV_FILE" ]] || return 0
-    line=$(grep -m1 "^${key}=" "$OC_ENV_FILE" || true)
+    line=$(env_read | grep -m1 "^${key}=" || true)
     printf '%s' "${line#*=}"
 }
 
 # Set KEY=VALUE in the .env file, keeping other lines. Root writes a temp file
 # and installs it as openclaw:openclaw 0600 (the Gateway reads it via
-# EnvironmentFile=; the agent's file tools are workspace-only).
+# EnvironmentFile=; the agent's file tools are workspace-only). `install`
+# replaces a symlink at the destination rather than writing through it.
 env_set() {
     local key="$1" value="$2" tmp
     tmp=$(mktemp)
-    if [[ -f "$OC_ENV_FILE" ]]; then
-        grep -v "^${key}=" "$OC_ENV_FILE" >"$tmp" || true
-    fi
+    env_read | grep -v "^${key}=" >"$tmp" || true
     printf '%s=%s\n' "$key" "$value" >>"$tmp"
     install -m 600 -o "$OC_USER" -g "$OC_USER" "$tmp" "$OC_ENV_FILE"
     rm -f "$tmp"
@@ -316,8 +335,7 @@ prompt_telegram_token() {
 }
 
 ensure_env() {
-    install -d -m 700 -o "$OC_USER" -g "$OC_USER" "$OC_STATE_DIR" "$OC_STATE_DIR/workspace" \
-        "$OC_STAGING_DIR"
+    user_private_dirs "$OC_STATE_DIR" "$OC_STATE_DIR/workspace" "$OC_STAGING_DIR"
 
     if [[ -z "$(env_get OPENCLAW_GATEWAY_TOKEN)" ]]; then
         local token
@@ -423,7 +441,8 @@ RestartSec=10
 [Install]
 WantedBy=default.target
 EOF
-    chmod 644 "$QUADLET_FILE"
+    # As the user: root must not follow links under the user's home.
+    run_as_user "$OC_USER" chmod 644 "$QUADLET_FILE"
 }
 
 # Run an openclaw CLI command in a throwaway container against the state dir.
@@ -602,9 +621,12 @@ apply_config() {
     info "Applying managed config baseline (OpenClaw validates it before saving)..."
     # The patch merges objects, so a group dropped from --telegram-group would
     # survive in the groups map. Clear it first (fails harmlessly if absent).
+    # If the patch below then fails, the groups stay cleared: the bot answers
+    # in fewer chats, never more.
     oc_offline "$image" config unset channels.telegram.groups </dev/null >/dev/null 2>&1 || true
     if ! printf '%s\n' "$patch" | oc_offline "$image" config patch --stdin; then
-        error "OpenClaw rejected the config patch. Inspect: $SETUP_CONF_DIR/last-config-patch.json"
+        warn "OpenClaw rejected the config patch. Inspect: $SETUP_CONF_DIR/last-config-patch.json"
+        return 1
     fi
     success "Config baseline applied"
 }
@@ -678,7 +700,7 @@ cmd_backup() {
     require_rootless_podman_user "$OC_USER"
     load_paths
     install -d -m 700 "$BACKUP_DIR"
-    install -d -m 700 -o "$OC_USER" -g "$OC_USER" "$OC_STAGING_DIR"
+    user_private_dirs "$OC_STAGING_DIR"
 
     info "$(date -Is) creating backup..."
     # Online backup: OpenClaw snapshots its SQLite stores consistently while
@@ -686,12 +708,22 @@ cmd_backup() {
     run_as_user "$OC_USER" podman exec "$OC_CONTAINER" \
         node dist/index.js backup create --verify --output /home/node/backup-staging
 
-    local f moved=0
+    # The staging dir is writable from the container, so an entry may be a
+    # symlink (chown/chmod would follow it to any file on the host) or not a
+    # file at all. mv renames the entry itself without following it; once it
+    # is in root's backup dir the container can't swap it, so check it there.
+    local f dest moved=0
     for f in "$OC_STAGING_DIR"/*.tar.gz; do
-        [[ -e "$f" ]] || continue
-        mv "$f" "$BACKUP_DIR/"
-        chown root:root "$BACKUP_DIR/$(basename "$f")"
-        chmod 600 "$BACKUP_DIR/$(basename "$f")"
+        [[ -e "$f" || -L "$f" ]] || continue
+        dest="$BACKUP_DIR/$(basename "$f")"
+        mv -T "$f" "$dest"
+        if [[ -L "$dest" || ! -f "$dest" ]]; then
+            warn "Discarding $(basename "$f"): not a regular file"
+            rm -rf -- "$dest"
+            continue
+        fi
+        chown -h root:root "$dest"
+        chmod 600 "$dest"
         moved=$((moved + 1))
     done
     ((moved > 0)) || error "Backup command produced no archive"
@@ -789,7 +821,12 @@ cmd_setup() {
 
     section "Step 4: Config baseline"
     service_stop
-    apply_config "$image" "$host"
+    if ! apply_config "$image" "$host"; then
+        # Don't leave the Gateway down: bring it back on the previous config.
+        service_start || true
+        error "Config baseline not applied; the Gateway was restarted on its previous config" \
+            "(with Telegram groups cleared). Fix the patch and re-run setup."
+    fi
 
     section "Step 5: Start"
     service_start || error "Could not start openclaw.service."

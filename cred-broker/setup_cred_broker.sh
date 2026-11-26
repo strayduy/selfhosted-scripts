@@ -392,7 +392,8 @@ RestartSec=10
 [Install]
 WantedBy=default.target
 EOF
-    chmod 644 "$QUADLET_FILE"
+    # As the user: root must not follow links under the user's home.
+    run_as_user "$CRED_BROKER_USER" chmod 644 "$QUADLET_FILE"
     success "Quadlet unit written to $QUADLET_FILE"
 }
 
