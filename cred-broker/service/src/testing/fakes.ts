@@ -14,7 +14,7 @@ export const TEST_CONFIG: Config = parseConfig({
 });
 
 export interface FakeCall {
-    op: "list" | "insert" | "patch" | "remove";
+    op: "list" | "get" | "insert" | "patch" | "remove";
     calendarId: string;
     eventId?: string;
     event?: calendar_v3.Schema$Event;
@@ -23,11 +23,19 @@ export interface FakeCall {
 export class FakeBackend implements CalendarBackend {
     readonly calls: FakeCall[] = [];
     events = new Map<string, calendar_v3.Schema$Event[]>();
+    // Events returned by get(), by event id. Unknown ids get a plain event.
+    stored = new Map<string, calendar_v3.Schema$Event>();
     private nextId = 1;
 
-    list(p: { calendarId: string }): Promise<calendar_v3.Schema$Event[]> {
+    list(p: { calendarId: string; maxResults: number }): Promise<{ items: calendar_v3.Schema$Event[]; more: boolean }> {
         this.calls.push({ op: "list", calendarId: p.calendarId });
-        return Promise.resolve(this.events.get(p.calendarId) ?? []);
+        const all = this.events.get(p.calendarId) ?? [];
+        return Promise.resolve({ items: all.slice(0, p.maxResults), more: all.length > p.maxResults });
+    }
+
+    get(calendarId: string, eventId: string): Promise<calendar_v3.Schema$Event> {
+        this.calls.push({ op: "get", calendarId, eventId });
+        return Promise.resolve(this.stored.get(eventId) ?? { id: eventId, summary: "existing" });
     }
 
     insert(calendarId: string, event: calendar_v3.Schema$Event): Promise<calendar_v3.Schema$Event> {

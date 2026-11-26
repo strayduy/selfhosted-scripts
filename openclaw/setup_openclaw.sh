@@ -41,6 +41,8 @@ IFS=$'\n\t'
 
 # Shared helpers: from the clone, or from the installed copy used by cron.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The common.sh actually sourced; install_backup_cron copies this one.
+COMMON_SH=""
 _common_found=false
 for _common_candidate in \
     "$SCRIPT_DIR/../lib/common.sh" \
@@ -48,6 +50,7 @@ for _common_candidate in \
     if [[ -f "$_common_candidate" ]]; then
         # shellcheck source=../lib/common.sh
         . "$_common_candidate"
+        COMMON_SH="$_common_candidate"
         _common_found=true
         break
     fi
@@ -141,7 +144,8 @@ Subcommands:
   update           Back up state, move to a new image (default: the pinned
                    one), health-check, and roll back image + state on failure.
   backup           Daily `openclaw backup create --verify` into
-                   /root/openclaw-backups (run by cron; 14 days kept).
+                   /root/openclaw-backups (run by cron; 14 days kept,
+                   including the pre-update state snapshots).
   cred-broker-tokens
                    Re-enter the broker client tokens (after 'rotate
                    client-tokens' on the broker).
@@ -641,12 +645,27 @@ restore_state() {
     warn "Restored state from $file; the failed state was moved to $aside"
 }
 
+# Install <src> as <dest> unless they're already the same file (running the
+# installed copy itself).
+install_copy() {
+    local mode="$1" src="$2" dest="$3"
+    if [[ -e "$dest" && "$(realpath "$src")" == "$(realpath "$dest")" ]]; then
+        return 0
+    fi
+    install -m "$mode" "$src" "$dest"
+}
+
+# Note on retention: the find in cmd_backup prunes every *.tar.gz older than
+# BACKUP_KEEP_DAYS, including the state-*-pre-<version> snapshots taken by
+# `update`. That's deliberate: two weeks after an update, rolling back by
+# hand is no longer sensible. Copy a snapshot elsewhere to keep it longer.
 install_backup_cron() {
     # Install this script + helpers at fixed paths so cron keeps working even
-    # if the clone moves.
-    install -m 755 "${BASH_SOURCE[0]}" "$INSTALLED_SCRIPT"
+    # if the clone moves. Called by both setup and update, so the copy cron
+    # runs never lags behind the checkout.
+    install_copy 755 "${BASH_SOURCE[0]}" "$INSTALLED_SCRIPT"
     install -d -m 755 "$(dirname "$INSTALLED_COMMON")"
-    install -m 644 "$SCRIPT_DIR/../lib/common.sh" "$INSTALLED_COMMON"
+    install_copy 644 "$COMMON_SH" "$INSTALLED_COMMON"
     cat >"$CRON_FILE" <<CRON
 # OpenClaw daily backup — managed by openclaw/setup_openclaw.sh
 30 3 * * * root $INSTALLED_SCRIPT backup >> /var/log/openclaw-backup.log 2>&1
@@ -694,30 +713,36 @@ cmd_setup() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --cred-broker-url)
-                CRED_BROKER_URL="${2:-}"
+                require_value "$@"
+                CRED_BROKER_URL="$2"
                 CRED_BROKER_URL="${CRED_BROKER_URL%/}"
                 shift 2
                 ;;
             --telegram-owner)
-                TELEGRAM_OWNER="${2:-}"
+                require_value "$@"
+                TELEGRAM_OWNER="$2"
                 shift 2
                 ;;
             --telegram-user)
+                require_value "$@"
                 users_given=true
-                new_users=$(csv_add "$new_users" "${2:-}")
+                new_users=$(csv_add "$new_users" "$2")
                 shift 2
                 ;;
             --telegram-group)
+                require_value "$@"
                 groups_given=true
-                new_groups=$(csv_add "$new_groups" "${2:-}")
+                new_groups=$(csv_add "$new_groups" "$2")
                 shift 2
                 ;;
             --model)
-                MODEL="${2:-}"
+                require_value "$@"
+                MODEL="$2"
                 shift 2
                 ;;
             --utility-model)
-                UTILITY_MODEL="${2:-}"
+                require_value "$@"
+                UTILITY_MODEL="$2"
                 shift 2
                 ;;
             -h | --help)
@@ -854,8 +879,14 @@ cmd_update() {
     fi
 
     write_quadlet "$target_image"
-    if service_start && wait_for healthz && wait_for readyz; then
+    # Only liveness decides rollback. readyz also needs Telegram to be
+    # reachable; a short Telegram outage shouldn't roll back a good update
+    # (setup treats it the same way).
+    if service_start && wait_for healthz; then
         success "OpenClaw updated to $target_image"
+        wait_for readyz \
+            || warn "Gateway is up but not ready (Telegram?). Check: ./openclaw/oc channels status --probe"
+        install_backup_cron
         if ! run_as_user "$OC_USER" podman exec "$OC_CONTAINER" \
             node dist/index.js mcp doctor broker --probe >/dev/null 2>&1; then
             warn "Broker MCP probe failed; check: sudo ./openclaw/oc mcp doctor broker --probe"

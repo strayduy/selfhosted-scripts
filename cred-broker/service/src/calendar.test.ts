@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CalendarService, resolveTimes } from "./calendar.ts";
+import { CalendarService, patchTime, resolveTimes } from "./calendar.ts";
 import { FakeBackend, TEST_CONFIG } from "./testing/fakes.ts";
 
 const TZ = TEST_CONFIG.timezone;
@@ -48,6 +48,42 @@ test("updateEvent patches only the given fields", async () => {
     await assert.rejects(svc.updateEvent("family", "abc", { end: "2026-12-04" }), /start is required/);
 });
 
+test("updateEvent clears the other time kind when switching all-day <-> timed", async () => {
+    const backend = new FakeBackend();
+    const svc = new CalendarService(TEST_CONFIG, backend);
+
+    await svc.updateEvent("family", "abc", { start: "2026-12-03T18:00", end: "2026-12-03T19:00" });
+    assert.deepEqual(backend.calls.at(-1)?.event?.start, {
+        date: null,
+        dateTime: "2026-12-03T18:00:00",
+        timeZone: TZ,
+    });
+
+    await svc.updateEvent("family", "abc", { start: "2026-12-03" });
+    assert.deepEqual(backend.calls.at(-1)?.event?.start, { date: "2026-12-03", dateTime: null, timeZone: null });
+    assert.deepEqual(backend.calls.at(-1)?.event?.end, { date: "2026-12-04", dateTime: null, timeZone: null });
+
+    // Offset times still get a zone, which Google needs for recurrences.
+    assert.deepEqual(patchTime({ dateTime: "2026-12-03T18:00:00-05:00" }, TZ), {
+        date: null,
+        dateTime: "2026-12-03T18:00:00-05:00",
+        timeZone: TZ,
+    });
+});
+
+test("events with guests can't be updated or deleted", async () => {
+    const backend = new FakeBackend();
+    backend.stored.set("shared", { id: "shared", attendees: [{ email: "someone@example.com" }] });
+    const svc = new CalendarService(TEST_CONFIG, backend);
+
+    await assert.rejects(svc.updateEvent("family", "shared", { description: "secret" }), /has guests/);
+    await assert.rejects(svc.deleteEvent("family", "shared"), /has guests/);
+    assert.ok(!backend.calls.some((c) => c.op === "patch" || c.op === "remove"));
+
+    await svc.deleteEvent("family", "mine");
+    assert.equal(backend.calls.at(-1)?.op, "remove");
+});
+
 test("listEvents spans calendars, sorts by start and limits the range", async () => {
     const backend = new FakeBackend();
     backend.events.set("family@group.calendar.google.com", [
@@ -57,7 +93,8 @@ test("listEvents spans calendars, sorts by start and limits the range", async ()
         { id: "a", summary: "Earlier", start: { date: "2026-12-03" }, end: { date: "2026-12-04" }, description: "x".repeat(5000) },
     ]);
     const svc = new CalendarService(TEST_CONFIG, backend);
-    const events = await svc.listEvents({ from: "2026-12-01", to: "2026-12-10", maxResults: 50 });
+    const { events, truncated } = await svc.listEvents({ from: "2026-12-01", to: "2026-12-10", maxResults: 50 });
+    assert.equal(truncated, false);
     assert.deepEqual(
         events.map((e) => [e.calendar, e.title, e.allDay]),
         [
@@ -66,6 +103,14 @@ test("listEvents spans calendars, sorts by start and limits the range", async ()
         ],
     );
     assert.ok((events[0]?.description?.length ?? 0) <= 2001);
+
+    // The cap applies to the merged list; the earliest events are kept.
+    const capped = await svc.listEvents({ from: "2026-12-01", to: "2026-12-10", maxResults: 1 });
+    assert.deepEqual(
+        capped.events.map((e) => e.title),
+        ["Earlier"],
+    );
+    assert.equal(capped.truncated, true);
 
     await assert.rejects(svc.listEvents({ from: "2026-01-01", to: "2026-12-31", maxResults: 10 }), /range too long/);
     await assert.rejects(svc.listEvents({ from: "2026-12-05", to: "2026-12-01", maxResults: 10 }), /after/);

@@ -12,7 +12,12 @@
 //     computer use, ...) and no `mcp_servers` / `container`: those would let a
 //     request reach the internet from Anthropic's side, bypassing OpenClaw's
 //     tool policy. Only plain client-defined tools are allowed.
+//   - Content blocks (in `messages` and `system`) must be of an allowlisted
+//     type, and image/document sources must be inline. A `{"type":"url"}`
+//     source makes Anthropic fetch that URL, which is an exfiltration channel
+//     (e.g. https://attacker.example/?q=<private data>).
 
+import { once } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { log } from "./log.ts";
 
@@ -35,6 +40,80 @@ export function modelAllowed(model: string, globs: readonly string[]): boolean {
 
 function isRecord(v: unknown): v is Record<string, unknown> {
     return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+// Content block types a client may send. Anything else (server_tool_use,
+// mcp_tool_use, container_upload, future types, ...) is rejected.
+const ALLOWED_BLOCK_TYPES = new Set([
+    "text",
+    "image",
+    "document",
+    "tool_use",
+    "tool_result",
+    "thinking",
+    "redacted_thinking",
+]);
+
+// Inline sources only. `url` makes Anthropic fetch the URL; `file` refers to
+// the Files API, which the broker doesn't expose.
+const ALLOWED_SOURCE_TYPES = new Set(["base64", "text", "content"]);
+
+// Nesting is shallow in practice (tool_result -> blocks, document -> blocks).
+const MAX_BLOCK_DEPTH = 4;
+
+type Denial = { ok: false; status: number; message: string };
+
+function deny(status: number, message: string): Denial {
+    return { ok: false, status, message };
+}
+
+// Checks a `content` value: a plain string, or an array of content blocks.
+export function checkContent(content: unknown, where: string, depth = 0): Denial | null {
+    if (typeof content === "string") return null;
+    if (!Array.isArray(content)) return deny(400, `${where} must be a string or an array`);
+    if (depth > MAX_BLOCK_DEPTH) return deny(400, `${where} is nested too deeply`);
+    for (const block of content) {
+        const denial = checkBlock(block, where, depth);
+        if (denial !== null) return denial;
+    }
+    return null;
+}
+
+function checkBlock(block: unknown, where: string, depth: number): Denial | null {
+    if (!isRecord(block)) return deny(400, `${where}: content block must be an object`);
+    const type = block["type"];
+    if (typeof type !== "string" || !ALLOWED_BLOCK_TYPES.has(type)) {
+        return deny(403, `${where}: content block type not allowed by broker: ${JSON.stringify(type)}`);
+    }
+    if (type === "image" || type === "document") {
+        const source = block["source"];
+        if (!isRecord(source)) return deny(400, `${where}: ${type} block needs a source`);
+        const sourceType = source["type"];
+        if (typeof sourceType !== "string" || !ALLOWED_SOURCE_TYPES.has(sourceType)) {
+            return deny(403, `${where}: ${type} source not allowed by broker: ${JSON.stringify(sourceType)}`);
+        }
+        if (sourceType === "content") return checkContent(source["content"], where, depth + 1);
+    }
+    if (type === "tool_result" && block["content"] !== undefined) {
+        return checkContent(block["content"], where, depth + 1);
+    }
+    return null;
+}
+
+function checkMessages(body: Record<string, unknown>): Denial | null {
+    const system = body["system"];
+    if (system !== undefined) {
+        const denial = checkContent(system, "system");
+        if (denial !== null) return denial;
+    }
+    const messages = body["messages"];
+    if (!Array.isArray(messages)) return deny(400, "messages must be an array");
+    for (const [i, message] of messages.entries()) {
+        if (!isRecord(message)) return deny(400, `messages[${i}] must be an object`);
+        const denial = checkContent(message["content"], `messages[${i}]`);
+        if (denial !== null) return denial;
+    }
+    return null;
 }
 
 export function checkRequest(path: string, body: unknown, allowedModels: readonly string[]): PolicyResult {
@@ -76,6 +155,8 @@ export function checkRequest(path: string, body: unknown, allowedModels: readonl
             }
         }
     }
+    const denial = checkMessages(body);
+    if (denial !== null) return denial;
     return { ok: true, model };
 }
 
@@ -279,7 +360,11 @@ export async function proxyAnthropic(
     try {
         if (upstream.body !== null) {
             for await (const chunk of upstream.body as AsyncIterable<Uint8Array>) {
-                res.write(chunk);
+                // Respect backpressure so a slow client can't make the broker
+                // buffer the whole response. The abort signal (client gone)
+                // rejects the wait instead of hanging on a `drain` that never
+                // comes.
+                if (!res.write(chunk)) await once(res, "drain", { signal: abort.signal });
                 if (streaming) {
                     scanner.push(chunk);
                 } else if (collectedBytes < 1024 * 1024) {

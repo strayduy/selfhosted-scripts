@@ -7,7 +7,10 @@
 //     write uses sendUpdates=none, so the agent can't make Google email
 //     anyone (closes the "invite attacker@example.com with your schedule in the
 //     description" exfiltration path).
-//   - Updates are partial patches that never touch attendees.
+//   - Updates are partial patches that never touch attendees, and events
+//     that already have guests can't be changed or deleted at all: Google
+//     syncs edits to guests' calendars even with sendUpdates=none, so editing
+//     such an event's description would leak data just like an invite would.
 
 import { calendar, auth, type calendar_v3 } from "@googleapis/calendar";
 import type { CalendarConfig, Config, ServiceAccountKey } from "./config.ts";
@@ -22,13 +25,16 @@ export const MAX_DESCRIPTION_CHARS = 2000;
 
 // The subset of the Google Calendar API this broker uses. Tests supply a fake.
 export interface CalendarBackend {
+    // Returns up to `maxResults` events (following pages as needed) and
+    // whether more were left.
     list(params: {
         calendarId: string;
         timeMin: string;
         timeMax: string;
         q?: string;
         maxResults: number;
-    }): Promise<calendar_v3.Schema$Event[]>;
+    }): Promise<{ items: calendar_v3.Schema$Event[]; more: boolean }>;
+    get(calendarId: string, eventId: string): Promise<calendar_v3.Schema$Event>;
     insert(calendarId: string, event: calendar_v3.Schema$Event): Promise<calendar_v3.Schema$Event>;
     patch(calendarId: string, eventId: string, event: calendar_v3.Schema$Event): Promise<calendar_v3.Schema$Event>;
     remove(calendarId: string, eventId: string): Promise<void>;
@@ -41,16 +47,29 @@ export function googleBackend(key: ServiceAccountKey): CalendarBackend {
     const api = calendar({ version: "v3", auth: client });
     return {
         async list(p) {
-            const res = await api.events.list({
-                calendarId: p.calendarId,
-                timeMin: p.timeMin,
-                timeMax: p.timeMax,
-                singleEvents: true,
-                orderBy: "startTime",
-                maxResults: p.maxResults,
-                ...(p.q !== undefined ? { q: p.q } : {}),
-            });
-            return res.data.items ?? [];
+            const items: calendar_v3.Schema$Event[] = [];
+            let pageToken: string | undefined;
+            for (;;) {
+                const res = await api.events.list({
+                    calendarId: p.calendarId,
+                    timeMin: p.timeMin,
+                    timeMax: p.timeMax,
+                    singleEvents: true,
+                    orderBy: "startTime",
+                    // Google caps a page at 250.
+                    maxResults: Math.min(250, p.maxResults - items.length),
+                    ...(p.q !== undefined ? { q: p.q } : {}),
+                    ...(pageToken !== undefined ? { pageToken } : {}),
+                });
+                items.push(...(res.data.items ?? []));
+                pageToken = res.data.nextPageToken ?? undefined;
+                if (pageToken === undefined) return { items, more: false };
+                if (items.length >= p.maxResults) return { items: items.slice(0, p.maxResults), more: true };
+            }
+        },
+        async get(calendarId, eventId) {
+            const res = await api.events.get({ calendarId, eventId });
+            return res.data;
         },
         async insert(calendarId, event) {
             const res = await api.events.insert({ calendarId, sendUpdates: "none", requestBody: event });
@@ -102,6 +121,32 @@ export function summarize(label: string, e: calendar_v3.Schema$Event): EventSumm
     }
     if (e.status != null && e.status !== "confirmed") summary.status = e.status;
     return summary;
+}
+
+export interface EventList {
+    events: EventSummary[];
+    // True if the range held more events than `maxResults`; narrow the range
+    // or the calendars to see the rest.
+    truncated: boolean;
+}
+
+// Google's patch merges nested objects, so switching an event between
+// all-day and timed must clear the other kind's fields explicitly, or Google
+// ends up with both `date` and `dateTime` and rejects the patch. A timeZone
+// is always set on timed events: Google needs one to expand recurrences.
+export function patchTime(t: EventTime, timeZone: string): calendar_v3.Schema$EventDateTime {
+    if (t.date !== undefined) return { date: t.date, dateTime: null, timeZone: null };
+    return { date: null, dateTime: t.dateTime ?? null, timeZone: t.timeZone ?? timeZone };
+}
+
+// Refuses to modify events that have guests (see the header comment).
+export function assertNoGuests(event: calendar_v3.Schema$Event): void {
+    if ((event.attendees?.length ?? 0) > 0) {
+        throw new Error(
+            "this event has guests; the assistant can't change or delete it " +
+                "(edits would be shared with the guests). Ask a person to do it in Google Calendar.",
+        );
+    }
 }
 
 export interface EventFields {
@@ -165,7 +210,7 @@ export class CalendarService {
         to: string;
         query?: string | undefined;
         maxResults: number;
-    }): Promise<EventSummary[]> {
+    }): Promise<EventList> {
         const timeMin = toRfc3339(p.from, this.timeZone);
         const timeMax = toRfc3339(p.to, this.timeZone);
         const spanDays = (Date.parse(timeMax) - Date.parse(timeMin)) / 86_400_000;
@@ -176,17 +221,24 @@ export class CalendarService {
         const results = await Promise.all(
             labels.map(async (label) => {
                 const cal = this.get(label, false);
-                const items = await this.backend.list({
+                const { items, more } = await this.backend.list({
                     calendarId: cal.id,
                     timeMin,
                     timeMax,
                     maxResults: p.maxResults,
                     ...(p.query !== undefined ? { q: p.query } : {}),
                 });
-                return items.map((e) => summarize(label, e));
+                return { events: items.map((e) => summarize(label, e)), more };
             }),
         );
-        return results.flat().sort((a, b) => sortKey(a, this.timeZone) - sortKey(b, this.timeZone));
+        const all = results
+            .flatMap((r) => r.events)
+            .sort((a, b) => sortKey(a, this.timeZone) - sortKey(b, this.timeZone));
+        // maxResults caps the merged list too, so the earliest events win.
+        return {
+            events: all.slice(0, p.maxResults),
+            truncated: all.length > p.maxResults || results.some((r) => r.more),
+        };
     }
 
     async createEvent(label: string, f: EventFields & { title: string; start: string }): Promise<EventSummary> {
@@ -212,19 +264,21 @@ export class CalendarService {
         if (f.start !== undefined || f.end !== undefined) {
             if (f.start === undefined) throw new Error("start is required when changing times");
             const times = resolveTimes(f.start, f.end, this.timeZone);
-            patch.start = times.start;
-            patch.end = times.end;
+            patch.start = patchTime(times.start, this.timeZone);
+            patch.end = patchTime(times.end, this.timeZone);
         }
         if (f.title !== undefined) patch.summary = f.title;
         if (f.location !== undefined) patch.location = f.location;
         if (f.description !== undefined) patch.description = f.description;
         if (f.recurrence !== undefined) patch.recurrence = f.recurrence;
         if (Object.keys(patch).length === 0) throw new Error("nothing to update");
+        assertNoGuests(await this.backend.get(cal.id, eventId));
         return summarize(label, await this.backend.patch(cal.id, eventId, patch));
     }
 
     async deleteEvent(label: string, eventId: string): Promise<void> {
         const cal = this.get(label, true);
+        assertNoGuests(await this.backend.get(cal.id, eventId));
         await this.backend.remove(cal.id, eventId);
     }
 }

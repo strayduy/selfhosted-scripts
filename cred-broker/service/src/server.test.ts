@@ -139,7 +139,10 @@ test("MCP tools call through, validate input and rate-limit writes", async () =>
     assert.equal(bad.isError, true);
     assert.match(text(bad), /invalid time/);
 
-    // Limit is 2 writes: the bad-time call above consumed the second slot.
+    // Limit is 2 writes. The bad-time call failed, so it gave its slot back:
+    // this delete takes the second slot and the next write is refused.
+    const deleted = await client.callTool({ name: "delete_event", arguments: { calendar: "family", eventId: "evt1" } });
+    assert.notEqual(deleted.isError, true, text(deleted));
     const limited = await client.callTool({ name: "delete_event", arguments: { calendar: "family", eventId: "evt1" } });
     assert.equal(limited.isError, true);
     assert.match(text(limited), /limit/);

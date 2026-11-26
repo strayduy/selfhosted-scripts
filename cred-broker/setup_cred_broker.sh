@@ -99,6 +99,7 @@ Subcommands:
             /etc/broker/broker.json only when given.
   update    Rebuild the image from this checkout (git pull first), restart,
             health-check, and roll back to the previous image on failure.
+            Also re-binds the port if this machine's Tailscale IP changed.
   rotate    Replace one credential and restart. 'client-tokens' generates new
             OpenClaw client tokens; re-run setup_openclaw.sh afterwards.
   acl       Print the Tailscale ACL snippet that limits who can reach the broker.
@@ -316,8 +317,10 @@ build_image() {
 
     # The clone usually lives under an admin's 0750 home that the broker user
     # can't read, so stage the build context into the broker's own home.
-    rm -rf "$BUILD_DIR"
-    # As the broker user, so a missing ~/.cache isn't created root-owned.
+    # Both as the broker user: the path is under its home, so root must not
+    # follow anything it may have planted there (e.g. ~/.cache as a symlink),
+    # and a missing ~/.cache shouldn't be created root-owned.
+    run_as_user "$CRED_BROKER_USER" rm -rf "$BUILD_DIR"
     run_as_user "$CRED_BROKER_USER" mkdir -p -m 700 "$BUILD_DIR"
     tar -C "$CRED_BROKER_SERVICE_SRC" --exclude=node_modules --exclude=dist -cf - . \
         | run_as_user "$CRED_BROKER_USER" tar -C "$BUILD_DIR" -xf -
@@ -370,7 +373,10 @@ Pull=never
 UserNS=keep-id:uid=$CONTAINER_UID,gid=$CONTAINER_UID
 Volume=$CRED_BROKER_CONF:/etc/broker/broker.json:ro
 ${secret_lines}# Tailscale interface only. Who may connect is decided by the tailnet ACL
-# ('setup_cred_broker.sh acl') plus the client tokens.
+# ('setup_cred_broker.sh acl') plus the client tokens. The IP is fixed when
+# this file is written: if this machine's Tailscale IP ever changes, the
+# bind fails and the unit keeps restarting. 'setup_cred_broker.sh update'
+# notices and rewrites it.
 PublishPort=$ts_ip:$CRED_BROKER_PORT:$CRED_BROKER_PORT
 ReadOnly=true
 NoNewPrivileges=true
@@ -394,6 +400,14 @@ quadlet_image() {
     local line
     line=$(grep -m1 '^Image=' "$QUADLET_FILE" 2>/dev/null || true)
     printf '%s' "${line#Image=}"
+}
+
+# The host IP in PublishPort=<ip>:<port>:<port>.
+quadlet_ip() {
+    local line
+    line=$(grep -m1 '^PublishPort=' "$QUADLET_FILE" 2>/dev/null || true)
+    line="${line#PublishPort=}"
+    printf '%s' "${line%%:*}"
 }
 
 open_firewall() {
@@ -449,15 +463,18 @@ cmd_setup() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --timezone)
-                tz="${2:-}"
+                require_value "$@"
+                tz="$2"
                 shift 2
                 ;;
             --calendar)
-                calendars+=("${2:-}")
+                require_value "$@"
+                calendars+=("$2")
                 shift 2
                 ;;
             --google-key)
-                google_key="${2:-}"
+                require_value "$@"
+                google_key="$2"
                 shift 2
                 ;;
             -h | --help)
@@ -519,18 +536,23 @@ cmd_update() {
     preflight
     [[ -f "$QUADLET_FILE" ]] || error "Broker isn't set up yet; run 'setup' first."
 
-    local current new ts_ip
+    local current new ts_ip current_ip
     current=$(quadlet_image)
+    current_ip=$(quadlet_ip)
     ts_ip=$(tailscale_ip)
 
     section "Updating broker"
     new=$(build_image)
-    if [[ "$new" == "$current" ]]; then
-        success "Already running $current — nothing to do"
+    if [[ "$new" == "$current" && "$ts_ip" == "$current_ip" ]]; then
+        success "Already running $current on $ts_ip — nothing to do"
         return 0
     fi
     info "Current image: $current"
     info "New image:     $new"
+    if [[ "$ts_ip" != "$current_ip" ]]; then
+        warn "Tailscale IP changed: $current_ip -> $ts_ip. Re-binding the broker;"
+        warn "re-run setup_openclaw.sh setup --cred-broker-url http://$ts_ip:$CRED_BROKER_PORT"
+    fi
 
     write_quadlet "$new" "$ts_ip"
     if reload_and_restart && wait_for_healthy "$ts_ip"; then
@@ -553,7 +575,8 @@ cmd_rotate() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --google-key)
-                google_key="${2:-}"
+                require_value "$@"
+                google_key="$2"
                 shift 2
                 ;;
             *) error "Unknown option: $1" ;;

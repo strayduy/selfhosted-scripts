@@ -59,6 +59,17 @@ have_tty() {
     { : </dev/tty; } 2>/dev/null
 }
 
+# ── Argument parsing ──────────────────────────────────────────────────────────
+
+# Abort unless the flag at "$1" has a value. Call before `shift 2`, so a
+# trailing `--flag` gets a clear message instead of a failing `shift`.
+# A value starting with `--` is taken to be the next flag, not a value.
+#
+# Usage: require_value "$@"   (inside the option-parsing loop)
+require_value() {
+    [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || error "$1 needs a value."
+}
+
 # ── Preflight ─────────────────────────────────────────────────────────────────
 
 # Abort unless running as root (EUID 0).

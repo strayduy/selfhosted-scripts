@@ -54,12 +54,18 @@ function errorMessage(err: unknown): string {
     return String(err);
 }
 
-async function run(tool: string, fields: Record<string, string | undefined>, fn: () => Promise<unknown>) {
+async function run(
+    tool: string,
+    fields: Record<string, string | undefined>,
+    fn: () => Promise<unknown>,
+    onError?: () => void,
+) {
     try {
         const result = await fn();
         log("tool.call", { tool, ok: true, ...fields });
         return ok(result);
     } catch (err) {
+        onError?.();
         const message = errorMessage(err);
         log("tool.call", { tool, ok: false, error: message, ...fields });
         return fail(message);
@@ -104,6 +110,7 @@ export function buildMcpServer(deps: ToolDeps): McpServer {
             description:
                 "List events between `from` and `to` (max 100 days), across all calendars or the ones given. " +
                 "Recurring events are expanded into individual occurrences. " +
+                "If `truncated` is true there were more events than `maxResults`; narrow the range. " +
                 TIME_HELP,
             inputSchema: {
                 from: z.string().describe("Start of the range (inclusive)."),
@@ -134,6 +141,13 @@ export function buildMcpServer(deps: ToolDeps): McpServer {
             log("tool.rate_limited", { tool });
             return fail("calendar write limit reached for this hour; try again later");
         };
+        // A failed write (bad input, unknown event, event with guests, Google
+        // error) changed nothing, so it gives its slot back. The cap is on
+        // damage, not on attempts. Rare edge: a timeout after Google already
+        // committed the write is refunded too.
+        const refundWrite = (): void => {
+            deps.writeLimiter.refund();
+        };
 
         server.registerTool(
             "create_event",
@@ -158,6 +172,7 @@ export function buildMcpServer(deps: ToolDeps): McpServer {
                 guardWrite("create_event") ??
                 (await run("create_event", { calendar: args.calendar, title: args.title }, () =>
                     deps.calendar.createEvent(args.calendar, args),
+                    refundWrite,
                 )),
         );
 
@@ -185,6 +200,7 @@ export function buildMcpServer(deps: ToolDeps): McpServer {
                 guardWrite("update_event") ??
                 (await run("update_event", { calendar: args.calendar, eventId: args.eventId }, () =>
                     deps.calendar.updateEvent(args.calendar, args.eventId, args),
+                    refundWrite,
                 )),
         );
 
@@ -203,7 +219,7 @@ export function buildMcpServer(deps: ToolDeps): McpServer {
                 (await run("delete_event", { calendar: args.calendar, eventId: args.eventId }, async () => {
                     await deps.calendar.deleteEvent(args.calendar, args.eventId);
                     return { deleted: true };
-                })),
+                }, refundWrite)),
         );
     }
 

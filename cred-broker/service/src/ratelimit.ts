@@ -22,4 +22,11 @@ export class RateLimiter {
         this.events.push(t);
         return true;
     }
+
+    // Gives back the most recently taken slot (e.g. the action failed and did
+    // nothing). With concurrent callers it may return a different caller's
+    // slot; the count, which is all that matters, is the same.
+    refund(): void {
+        this.events.pop();
+    }
 }
