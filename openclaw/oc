@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+#
+# Run an `openclaw` CLI command inside the running OpenClaw container, as the
+# openclaw service user.
+#
+# Usage: sudo ./openclaw/oc <openclaw args...>
+#   sudo ./openclaw/oc status
+#   sudo ./openclaw/oc devices list
+#   sudo ./openclaw/oc devices approve <request-id>
+#   sudo ./openclaw/oc channels status --probe
+#   sudo ./openclaw/oc mcp doctor broker --probe
+#   sudo ./openclaw/oc logs --follow
+#
+# Prerequisites:
+#   - openclaw/setup_openclaw.sh setup has run and the Gateway is running.
+#
+# Config changes made here are fine for things setup doesn't manage (agents,
+# automations, ...). The managed baseline (gateway auth, provider, MCP, tool
+# policy, Telegram allowlists) is restored on the next `setup` run; change
+# those through setup_openclaw.sh flags instead.
+
+set -euo pipefail
+IFS=$'\n\t'
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/common.sh
+. "$SCRIPT_DIR/../lib/common.sh"
+
+OC_USER="openclaw"
+OC_CONTAINER="openclaw"
+
+main() {
+    require_root
+    require_rootless_podman_user "$OC_USER"
+    [[ $# -gt 0 ]] || error "Usage: sudo $0 <openclaw args...>   (e.g. status, devices list)"
+
+    local -a tty_flags=(-i)
+    [[ -t 0 && -t 1 ]] && tty_flags+=(-t)
+    run_as_user "$OC_USER" podman exec "${tty_flags[@]}" "$OC_CONTAINER" \
+        node dist/index.js "$@"
+}
+
+main "$@"

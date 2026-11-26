@@ -43,3 +43,27 @@ repos:
     hooks:
       - id: shfmt
         args: [-i, "4", -ci, -bn]
+
+  # TypeScript checks for the broker service (cred-broker/service). These use the
+  # project's own pinned toolchain, so install it once per clone:
+  #   (cd cred-broker/service && npm ci)
+  - repo: local
+    hooks:
+      - id: cred-broker-typecheck
+        name: cred-broker typecheck (tsc --noEmit)
+        entry: npm --prefix cred-broker/service run --silent typecheck
+        language: system
+        files: ^cred-broker/service/
+        pass_filenames: false
+      - id: cred-broker-lint
+        name: cred-broker lint (eslint)
+        entry: npm --prefix cred-broker/service run --silent lint
+        language: system
+        files: ^cred-broker/service/
+        pass_filenames: false
+      - id: cred-broker-test
+        name: cred-broker tests (node --test)
+        entry: npm --prefix cred-broker/service test --silent
+        language: system
+        files: ^cred-broker/service/
+        pass_filenames: false

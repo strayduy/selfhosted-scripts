@@ -26,6 +26,14 @@ Each `client/` subtree carries its own tooling and conventions (e.g.
 `client/digitalocean/fleeting` is a Rust project with its own `Cargo.toml` and
 pinned toolchain). When adding a laptop-run tool, place it under `client/`.
 
+`cred-broker/service/` is the other exception: a TypeScript project that runs
+on the droplet but only inside a container built by
+`cred-broker/setup_cred_broker.sh`. The bash style guide doesn't apply to it.
+It uses strict `tsc`, `typescript-eslint` (`strictTypeChecked`) and
+`node --test`, all wired into pre-commit. Run `npm ci` in
+`cred-broker/service` once per clone so the hooks work. Dependencies are
+pinned exactly in `package.json` and `package-lock.json`.
+
 ## Script style guide
 
 These conventions apply to every `*.sh` file in the repo. When editing an

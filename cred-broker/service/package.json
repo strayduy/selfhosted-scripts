@@ -1,0 +1,32 @@
+{
+  "name": "cred-broker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Credential broker for OpenClaw: a narrow Google Calendar + web search MCP server and an allowlisted Anthropic pass-through.",
+  "type": "module",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=24"
+  },
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "node --test 'src/**/*.test.ts'",
+    "start": "node dist/index.js",
+    "check": "npm run typecheck && npm run lint && npm test"
+  },
+  "dependencies": {
+    "@googleapis/calendar": "20.2.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "24.19.4",
+    "eslint": "10.15.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0"
+  }
+}

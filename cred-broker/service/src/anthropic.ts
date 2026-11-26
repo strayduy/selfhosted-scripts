@@ -1,0 +1,307 @@
+// Allowlisted pass-through to the Anthropic Messages API.
+//
+// OpenClaw's `anthropic` provider points its baseUrl at <broker>/anthropic and
+// sends the broker client token as its "API key". The broker checks that
+// token, enforces the request policy below, swaps in the real key and streams
+// the upstream response back unchanged.
+//
+// Policy (deny by default):
+//   - Only POST /v1/messages and /v1/messages/count_tokens.
+//   - `model` must match an allowlisted glob.
+//   - No Anthropic server-side tools (web_fetch, web_search, code_execution,
+//     computer use, ...) and no `mcp_servers` / `container`: those would let a
+//     request reach the internet from Anthropic's side, bypassing OpenClaw's
+//     tool policy. Only plain client-defined tools are allowed.
+
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { log } from "./log.ts";
+
+export const ALLOWED_PATHS = new Set(["/v1/messages", "/v1/messages/count_tokens"]);
+
+// Request headers forwarded upstream. Everything else (including the client's
+// own credentials) is dropped.
+const FORWARD_REQUEST_HEADERS = ["anthropic-version", "anthropic-beta", "content-type", "accept"];
+
+export type PolicyResult = { ok: true; model: string } | { ok: false; status: number; message: string };
+
+export function globToRegExp(glob: string): RegExp {
+    const escaped = glob.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+    return new RegExp(`^${escaped}$`);
+}
+
+export function modelAllowed(model: string, globs: readonly string[]): boolean {
+    return globs.some((g) => globToRegExp(g).test(model));
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+    return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+export function checkRequest(path: string, body: unknown, allowedModels: readonly string[]): PolicyResult {
+    if (!ALLOWED_PATHS.has(path)) {
+        return { ok: false, status: 404, message: `endpoint not allowed by broker: ${path}` };
+    }
+    if (!isRecord(body)) {
+        return { ok: false, status: 400, message: "request body must be a JSON object" };
+    }
+    const model = body["model"];
+    if (typeof model !== "string" || model === "") {
+        return { ok: false, status: 400, message: "missing model" };
+    }
+    if (!modelAllowed(model, allowedModels)) {
+        return { ok: false, status: 403, message: `model not allowed by broker: ${model}` };
+    }
+    for (const field of ["mcp_servers", "container"]) {
+        if (body[field] !== undefined) {
+            return { ok: false, status: 403, message: `field not allowed by broker: ${field}` };
+        }
+    }
+    const tools = body["tools"];
+    if (tools !== undefined) {
+        if (!Array.isArray(tools)) {
+            return { ok: false, status: 400, message: "tools must be an array" };
+        }
+        for (const tool of tools) {
+            if (!isRecord(tool)) {
+                return { ok: false, status: 400, message: "tool must be an object" };
+            }
+            const type = tool["type"];
+            if (type !== undefined && type !== "custom") {
+                const name = typeof tool["name"] === "string" ? tool["name"] : "?";
+                return {
+                    ok: false,
+                    status: 403,
+                    message: `server-side tool not allowed by broker: ${JSON.stringify(type)} (${name})`,
+                };
+            }
+        }
+    }
+    return { ok: true, model };
+}
+
+export function anthropicError(status: number, message: string): string {
+    const type =
+        status === 403
+            ? "permission_error"
+            : status === 404
+              ? "not_found_error"
+              : status === 401
+                ? "authentication_error"
+                : status === 413
+                  ? "request_too_large"
+                  : status === 429
+                    ? "rate_limit_error"
+                    : status >= 500
+                      ? "api_error"
+                      : "invalid_request_error";
+    return JSON.stringify({ type: "error", error: { type, message } });
+}
+
+export function sendAnthropicError(res: ServerResponse, status: number, message: string): void {
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end(anthropicError(status, message));
+}
+
+export interface Usage {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_input_tokens?: number;
+    cache_creation_input_tokens?: number;
+}
+
+const USAGE_KEYS = [
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+] as const;
+
+function mergeUsage(into: Usage, from: unknown): void {
+    if (!isRecord(from)) return;
+    for (const key of USAGE_KEYS) {
+        const v = from[key];
+        if (typeof v === "number") into[key] = v;
+    }
+}
+
+// Extracts token usage from a streamed (SSE) Messages response without
+// buffering it: message_start carries input usage, message_delta the final
+// output usage. Fed chunk by chunk as bytes pass through.
+export class SseUsageScanner {
+    readonly usage: Usage = {};
+    private buffer = "";
+    private readonly decoder = new TextDecoder();
+
+    push(chunk: Uint8Array): void {
+        this.buffer += this.decoder.decode(chunk, { stream: true });
+        let nl: number;
+        while ((nl = this.buffer.indexOf("\n")) >= 0) {
+            const line = this.buffer.slice(0, nl).trimEnd();
+            this.buffer = this.buffer.slice(nl + 1);
+            if (!line.startsWith("data:")) continue;
+            this.handleData(line.slice(5).trim());
+        }
+        // Guard against an unbounded line (no newline for a long time).
+        if (this.buffer.length > 1024 * 1024) this.buffer = "";
+    }
+
+    private handleData(data: string): void {
+        let event: unknown;
+        try {
+            event = JSON.parse(data);
+        } catch {
+            return;
+        }
+        if (!isRecord(event)) return;
+        if (event["type"] === "message_start" && isRecord(event["message"])) {
+            mergeUsage(this.usage, event["message"]["usage"]);
+        } else if (event["type"] === "message_delta") {
+            mergeUsage(this.usage, event["usage"]);
+        }
+    }
+}
+
+export function usageFromJson(body: string): Usage {
+    const usage: Usage = {};
+    try {
+        const parsed: unknown = JSON.parse(body);
+        if (isRecord(parsed)) mergeUsage(usage, parsed["usage"]);
+    } catch {
+        // Not JSON (e.g. an upstream HTML error page) — nothing to log.
+    }
+    return usage;
+}
+
+export interface AnthropicProxyOptions {
+    upstream: string;
+    apiKey: string;
+    allowedModels: readonly string[];
+    maxRequestBytes: number;
+    fetchImpl?: typeof fetch;
+}
+
+export async function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer | null> {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of req as AsyncIterable<Buffer>) {
+        size += chunk.length;
+        if (size > maxBytes) return null;
+        chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+}
+
+// Handles one request whose path has already had the /anthropic prefix
+// stripped and whose client token has already been verified.
+export async function proxyAnthropic(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    opts: AnthropicProxyOptions,
+): Promise<void> {
+    const started = Date.now();
+    if (req.method !== "POST") {
+        sendAnthropicError(res, 405, "only POST is allowed");
+        return;
+    }
+    if (!ALLOWED_PATHS.has(path)) {
+        sendAnthropicError(res, 404, `endpoint not allowed by broker: ${path}`);
+        return;
+    }
+
+    const raw = await readBody(req, opts.maxRequestBytes);
+    if (raw === null) {
+        sendAnthropicError(res, 413, "request body too large");
+        return;
+    }
+    let body: unknown;
+    try {
+        body = JSON.parse(raw.toString("utf8"));
+    } catch {
+        sendAnthropicError(res, 400, "request body is not valid JSON");
+        return;
+    }
+
+    const verdict = checkRequest(path, body, opts.allowedModels);
+    if (!verdict.ok) {
+        log("anthropic.denied", { path, status: verdict.status, reason: verdict.message });
+        sendAnthropicError(res, verdict.status, verdict.message);
+        return;
+    }
+
+    const headers = new Headers();
+    for (const name of FORWARD_REQUEST_HEADERS) {
+        const value = req.headers[name];
+        if (typeof value === "string") headers.set(name, value);
+    }
+    if (!headers.has("anthropic-version")) headers.set("anthropic-version", "2023-06-01");
+    headers.set("content-type", "application/json");
+    headers.set("x-api-key", opts.apiKey);
+
+    // Abort the upstream request if the client goes away mid-stream.
+    const abort = new AbortController();
+    res.on("close", () => {
+        if (!res.writableFinished) abort.abort();
+    });
+
+    const fetchImpl = opts.fetchImpl ?? fetch;
+    let upstream: Response;
+    try {
+        upstream = await fetchImpl(new URL(path, opts.upstream), {
+            method: "POST",
+            headers,
+            body: raw,
+            signal: abort.signal,
+        });
+    } catch (err) {
+        log("anthropic.upstream_error", { path, model: verdict.model, error: String(err) });
+        if (!res.headersSent) sendAnthropicError(res, 502, "upstream request failed");
+        return;
+    }
+
+    const outHeaders: Record<string, string> = {};
+    upstream.headers.forEach((value, name) => {
+        if (
+            name === "content-type" ||
+            name === "request-id" ||
+            name === "retry-after" ||
+            name.startsWith("anthropic-")
+        ) {
+            outHeaders[name] = value;
+        }
+    });
+    res.writeHead(upstream.status, outHeaders);
+
+    const streaming = (upstream.headers.get("content-type") ?? "").includes("text/event-stream");
+    const scanner = new SseUsageScanner();
+    const collected: Uint8Array[] = [];
+    let collectedBytes = 0;
+    try {
+        if (upstream.body !== null) {
+            for await (const chunk of upstream.body as AsyncIterable<Uint8Array>) {
+                res.write(chunk);
+                if (streaming) {
+                    scanner.push(chunk);
+                } else if (collectedBytes < 1024 * 1024) {
+                    collected.push(chunk);
+                    collectedBytes += chunk.length;
+                }
+            }
+        }
+        res.end();
+    } catch (err) {
+        log("anthropic.stream_error", { path, model: verdict.model, error: String(err) });
+        res.destroy();
+        return;
+    }
+
+    const usage = streaming ? scanner.usage : usageFromJson(Buffer.concat(collected).toString("utf8"));
+    log("anthropic.request", {
+        path,
+        model: verdict.model,
+        status: upstream.status,
+        streaming,
+        ms: Date.now() - started,
+        ...usage,
+    });
+}

@@ -17,6 +17,13 @@ selfhosted-scripts/
 │   └── tailscale.sh               # Tailscale helpers shared by the server/ scripts
 ├── vaultwarden/
 │   └── setup_vaultwarden.sh       # Deploy Vaultwarden behind Tailscale TLS
+├── cred-broker/
+│   ├── setup_cred_broker.sh       # Credential broker for OpenClaw (keys live here)
+│   └── service/                   # TypeScript MCP server + Anthropic pass-through
+├── openclaw/
+│   ├── setup_openclaw.sh          # OpenClaw Gateway behind Tailscale Serve
+│   ├── oc                         # Run `openclaw` CLI commands in the container
+│   └── README.md                  # End-to-end runbook (two droplets)
 ├── client/                        # Tools run from a client laptop, not the droplet
 │   └── digitalocean/
 │       ├── fleeting-spec.md       # Design spec for the fleeting CLI
@@ -25,7 +32,7 @@ selfhosted-scripts/
 └── README.md
 ```
 
-> **Convention:** top-level app/role directories (`server/`, `vaultwarden/`) run
+> **Convention:** top-level app/role directories (`server/`, `vaultwarden/`, `cred-broker/`, `openclaw/`) run
 > *on* the droplet, as `root`, on Ubuntu 24.04. Anything under `client/` runs
 > from your **laptop** instead — e.g. `client/digitalocean/fleeting` drives the
 > DigitalOcean API to create and tear down throwaway droplets.
@@ -157,6 +164,34 @@ the repo too so fresh installs match. `update <version>` also works; the
 quadlet is then pinned to the digest that was actually pulled, so a later
 re-push of that tag can't change what runs.
 
+### `cred-broker/setup_cred_broker.sh` and `openclaw/setup_openclaw.sh`
+
+A household [OpenClaw](https://docs.openclaw.ai) assistant on Telegram (shared
+Google calendar, to-do lists, meal planning, daily digests), split across two
+droplets so the OpenClaw droplet holds no API keys:
+
+- **Broker** (1 GB): one rootless container with the Anthropic, Tavily and Google
+  service-account credentials. Exposes a narrow MCP server (calendar tools with
+  no attendees, `sendUpdates=none`, a write rate limit; web search) and an
+  allowlisted Anthropic Messages pass-through, on its Tailscale IP only. The
+  source is in `cred-broker/service/` (TypeScript).
+- **OpenClaw** (2 GB): the Gateway in rootless Podman on `127.0.0.1`, published
+  over HTTPS by host-managed `tailscale serve`. `setup` owns a restrictive
+  baseline: no shell, built-in web or browser tools; workspace-only file tools;
+  Telegram allowlists. Re-running it restores the baseline.
+
+```
+Usage: sudo ./cred-broker/setup_cred_broker.sh setup --timezone <tz> --calendar <label>:<read|write>:<id> ... [--google-key <file>]
+       sudo ./cred-broker/setup_cred_broker.sh update | rotate <what> | acl
+       sudo ./openclaw/setup_openclaw.sh setup --cred-broker-url <url> --telegram-owner <id> [--telegram-user <id>] [--telegram-group <id>]
+       sudo ./openclaw/setup_openclaw.sh update [<version>] | backup | cred-broker-tokens | telegram-token
+       sudo ./openclaw/oc <openclaw args>
+```
+
+See [`openclaw/README.md`](./openclaw/README.md) for the full runbook: account
+setup, both droplets, calendar sharing, the Tailscale ACL, and a smoke-test
+checklist.
+
 ### `client/digitalocean/fleeting`
 
 A small Rust CLI (run from your **laptop**, not the droplet) for managing
@@ -213,6 +248,17 @@ Ubuntu-24.04 / `root` assumptions in `AGENTS.md`.
   stock profiles plus `setup_rootless_podman.sh`'s old unconfined overrides
   and `rootless-podman-apparmor.service`. They keep working; rebuild from a
   fresh droplet to get back to stock profiles.
+
+- **No egress filtering on the OpenClaw droplet.** Data exfiltration by a
+  prompt-injected agent is blocked only by the tool policy (no shell, no
+  `web_fetch`, no browser) and the broker's narrow tools. A plugin or future
+  tool that makes its own HTTP requests would not be stopped by the network.
+- **OpenClaw backups stay on the droplet.** The daily archives in
+  `/root/openclaw-backups` are lost with the droplet. Same off-droplet backup
+  gap as Vaultwarden.
+- **No Skylight integration.** Skylight only displays the Google calendars it
+  syncs. Writing to Skylight's own lists or meal plans would need its
+  undocumented API, which was deferred.
 
 ## Conventions
 
