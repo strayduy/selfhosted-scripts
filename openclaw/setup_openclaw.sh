@@ -95,12 +95,13 @@ OC_DEFAULT_MODEL="anthropic/claude-sonnet-4-6"
 OC_DEFAULT_UTILITY_MODEL="anthropic/claude-haiku-4-5"
 
 # Proxies whose X-Forwarded-For the Gateway trusts. `tailscale serve` connects
-# to 127.0.0.1:18789 on the host; what source address the Gateway then sees
-# depends on the rootless port forwarder (rootlessport/slirp4netns on Podman
-# 4.9: loopback or the slirp gateway 10.0.2.2). All of these are same-host
-# only. If the Control UI fails with `proxy_attribution_required`, check the
-# Gateway log for the peer address and adjust.
-OC_TRUSTED_PROXIES=("127.0.0.1" "::1" "10.0.2.2")
+# to 127.0.0.1:18789 on the host; rootless Podman 4.9 (slirp4netns +
+# rootlessport) then delivers it from the container's own slirp address,
+# 10.0.2.100 (observed on Ubuntu 24.04). Only reachable from inside this
+# container's network namespace. If the Control UI fails with
+# `proxy_attribution_required` (e.g. after a switch to pasta), look for
+# "unattributable proxy-shaped traffic from <addr>" in `oc logs` and adjust.
+OC_TRUSTED_PROXIES=("10.0.2.100")
 
 SETUP_CONF_DIR="/etc/openclaw"
 SETUP_CONF="$SETUP_CONF_DIR/setup.conf"
