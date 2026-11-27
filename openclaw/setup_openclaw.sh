@@ -91,7 +91,7 @@ OC_USERNS="keep-id:uid=$OC_CONTAINER_UID,gid=$OC_CONTAINER_GID"
 
 # Model ids are passed through the broker's allowlist (claude-sonnet-*,
 # claude-haiku-*). Check what the pinned release knows with: oc models list
-OC_DEFAULT_MODEL="anthropic/claude-sonnet-4-5"
+OC_DEFAULT_MODEL="anthropic/claude-sonnet-4-6"
 OC_DEFAULT_UTILITY_MODEL="anthropic/claude-haiku-4-5"
 
 # Proxies whose X-Forwarded-For the Gateway trusts. `tailscale serve` connects
@@ -166,7 +166,7 @@ Setup options (required on first run, remembered afterwards):
   --telegram-group <chat-id>  Allowed group chat id, e.g. -1001234567890
                               (repeatable). The bot answers every message
                               there without an @mention.
-  --model <provider/model>    Chat model (default: anthropic/claude-sonnet-4-5).
+  --model <provider/model>    Chat model (default: anthropic/claude-sonnet-4-6).
   --utility-model <p/m>       Cheap model for titles/recaps
                               (default: anthropic/claude-haiku-4-5).
 
