@@ -157,14 +157,20 @@ tailscale_ip() {
 }
 
 secret_exists() {
-    run_as_user "$CRED_BROKER_USER" podman secret inspect "$1" &>/dev/null
+    run_as_user "$CRED_BROKER_USER" podman secret inspect "$1" </dev/null &>/dev/null
 }
 
 # Store stdin as Podman secret <name>, replacing any existing one.
 secret_store() {
     local name="$1"
-    # The value travels over stdin, never argv. Podman 4.9 supports --replace.
-    run_as_user "$CRED_BROKER_USER" podman secret create --replace "$name" - >/dev/null
+    # The value travels over stdin, never argv. Podman 4.9 (Ubuntu 24.04) has a
+    # bug: --replace on a secret that doesn't exist yet fails with "deleting
+    # secret : : no secret data with ID". So only pass it when replacing.
+    local args=(podman secret create)
+    if secret_exists "$name"; then
+        args+=(--replace)
+    fi
+    run_as_user "$CRED_BROKER_USER" "${args[@]}" "$name" - >/dev/null
 }
 
 # Prompt (hidden) for a secret and store it.
