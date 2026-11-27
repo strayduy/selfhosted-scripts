@@ -81,6 +81,13 @@ OC_IMAGE="ghcr.io/openclaw/openclaw:2026.10.34@sha256:6217432664538c5abf22144681
 OC_USER="openclaw"
 OC_CONTAINER="openclaw"
 OC_PORT=18789
+# UID/GID of the image's 'node' user, which owns /home/node. The host user is
+# mapped onto it (keep-id:uid=,gid=) so OpenClaw can write its home (temp dir
+# under ~/.cache) while bind-mounted files stay owned by '$OC_USER' on the host.
+# Running as the host UID instead (often 1001) fails: EACCES on /home/node/.cache.
+OC_CONTAINER_UID=1000
+OC_CONTAINER_GID=1000
+OC_USERNS="keep-id:uid=$OC_CONTAINER_UID,gid=$OC_CONTAINER_GID"
 
 # Model ids are passed through the broker's allowlist (claude-sonnet-*,
 # claude-haiku-*). Check what the pinned release knows with: oc models list
@@ -412,9 +419,10 @@ Description=OpenClaw Gateway (rootless Podman)
 Image=$image
 ContainerName=$OC_CONTAINER
 Pull=never
-# Container user == host '$OC_USER', so the bind-mounted state stays owned by it.
-UserNS=keep-id
-User=%U:%G
+# Host '$OC_USER' maps to the image's 'node' user: the bind-mounted state stays
+# owned by '$OC_USER' on the host, and /home/node is writable in the container.
+UserNS=$OC_USERNS
+User=$OC_CONTAINER_UID:$OC_CONTAINER_GID
 Volume=$OC_STATE_DIR:/home/node/.openclaw
 Volume=$OC_STAGING_DIR:/home/node/backup-staging
 EnvironmentFile=$OC_ENV_FILE
@@ -452,7 +460,7 @@ oc_offline() {
     local image="$1"
     shift
     run_as_user "$OC_USER" podman run --rm -i \
-        --userns=keep-id --user "$(id -u "$OC_USER"):$(id -g "$OC_USER")" \
+        --userns="$OC_USERNS" --user "$OC_CONTAINER_UID:$OC_CONTAINER_GID" \
         -v "$OC_STATE_DIR:/home/node/.openclaw" \
         --env-file "$OC_ENV_FILE" -e HOME=/home/node \
         --network none --entrypoint node "$image" dist/index.js "$@"
