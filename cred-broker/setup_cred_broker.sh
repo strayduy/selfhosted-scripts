@@ -161,6 +161,7 @@ secret_exists() {
 }
 
 # Store stdin as Podman secret <name>, replacing any existing one.
+# stdin must be a pipe; Podman rejects a redirected regular file.
 secret_store() {
     local name="$1"
     # The value travels over stdin, never argv. Podman 4.9 (Ubuntu 24.04) has a
@@ -198,7 +199,10 @@ import_google_key() {
 
     local email
     email=$(jq -r '.client_email' "$path")
-    secret_store "$SECRET_GOOGLE" <"$path"
+    # Pipe, don't redirect: `podman secret create -` rejects stdin that isn't a
+    # pipe ("if `-` is used, data must be passed into stdin").
+    # shellcheck disable=SC2002
+    cat "$path" | secret_store "$SECRET_GOOGLE"
     shred -u "$path"
     install -d -m 750 -o root -g "$CRED_BROKER_USER" "$CRED_BROKER_CONF_DIR"
     printf '%s\n' "$email" >"$SA_EMAIL_FILE"
