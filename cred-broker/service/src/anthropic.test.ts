@@ -146,8 +146,19 @@ test("checkRequest allows the usual top-level fields", () => {
         tool_choice: { type: "auto" },
         thinking: { type: "enabled", budget_tokens: 1024 },
         service_tier: "auto",
+        output_config: { effort: "high", format: { type: "json_schema", schema: {} } },
     };
     assert.deepEqual(checkRequest("/v1/messages", body, GLOBS), { ok: true, model: "claude-sonnet-4-5" });
+});
+
+test("checkRequest rejects unknown or malformed output_config", () => {
+    const base = { model: "claude-sonnet-4-5", messages: [] };
+    const unknown = checkRequest("/v1/messages", { ...base, output_config: { effort: "low", x: 1 } }, GLOBS);
+    assert.ok(!unknown.ok);
+    assert.equal(unknown.status, 403);
+    const malformed = checkRequest("/v1/messages", { ...base, output_config: "high" }, GLOBS);
+    assert.ok(!malformed.ok);
+    assert.equal(malformed.status, 400);
 });
 
 test("filterBetas keeps allowlisted flags only", () => {

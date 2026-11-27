@@ -52,7 +52,12 @@ export const ALLOWED_TOP_LEVEL_FIELDS = new Set([
     "tool_choice",
     "thinking",
     "service_tier",
+    "output_config",
 ]);
+
+// Keys allowed inside `output_config`. Both only shape the model's output:
+// `effort` (sent with adaptive thinking) and `format` (structured output).
+export const ALLOWED_OUTPUT_CONFIG_FIELDS = new Set(["effort", "format"]);
 
 // Beta flags that only change model behaviour or limits, not what Anthropic
 // fetches or runs. Not here on purpose: web-fetch, code-execution, mcp-client,
@@ -207,6 +212,15 @@ export function checkRequest(path: string, body: unknown, allowedModels: readonl
                     status: 403,
                     message: `server-side tool not allowed by broker: ${JSON.stringify(type)} (${name})`,
                 };
+            }
+        }
+    }
+    const outputConfig = body["output_config"];
+    if (outputConfig !== undefined) {
+        if (!isRecord(outputConfig)) return deny(400, "output_config must be an object");
+        for (const key of Object.keys(outputConfig)) {
+            if (!ALLOWED_OUTPUT_CONFIG_FIELDS.has(key)) {
+                return deny(403, `output_config field not allowed by broker: ${key}`);
             }
         }
     }
