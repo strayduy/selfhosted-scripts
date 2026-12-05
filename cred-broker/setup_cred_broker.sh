@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 #
 # Deploy the household credential broker: one rootless Podman container that
-# holds the Anthropic, Tavily and Google service-account credentials and exposes
-#   - /mcp        a narrow Google Calendar + web search MCP server, and
-#   - /anthropic  an allowlisted Anthropic Messages API pass-through
+# holds the Tavily and Google service-account credentials and exposes a Google
+# Calendar and web search MCP server at /mcp
 # on <tailscale-ip>:8787, so the OpenClaw droplet never stores those secrets.
 #
 # Usage:
@@ -11,7 +10,7 @@
 #       --calendar <label>:<read|write>:<id> ...
 #                                       [--google-key <path>]
 #   sudo ./cred-broker/setup_cred_broker.sh update
-#   sudo ./cred-broker/setup_cred_broker.sh rotate <anthropic|tavily|google|client-tokens>
+#   sudo ./cred-broker/setup_cred_broker.sh rotate <tavily|google|client-tokens>
 #       [--google-key <path>]
 #   sudo ./cred-broker/setup_cred_broker.sh acl
 #   sudo ./cred-broker/setup_cred_broker.sh --help
@@ -20,14 +19,13 @@
 #   - bootstrap_server.sh --tailscale has run and the droplet is on the tailnet.
 #   - A 'broker' rootless-Podman account exists:
 #       sudo ./server/setup_rootless_podman.sh broker
-#   - An Anthropic API key (ideally in a Console workspace with a spend limit),
-#     a Tavily API key and a Google service-account JSON key. See README.md.
+#   - A Tavily API key and a Google service-account JSON key. See openclaw/README.md.
 #
 # What `setup` does:
-#   1. Writes /etc/broker/broker.json (calendars, time zone, model allowlist).
+#   1. Writes /etc/broker/broker.json (calendars and time zone).
 #   2. Stores missing secrets as rootless Podman secrets (hidden prompts; the
 #      service-account key file is imported, then shredded).
-#   3. Generates the two client tokens OpenClaw uses (reveal file under /root).
+#   3. Generates the MCP client token OpenClaw uses (reveal file under /root).
 #   4. Builds the broker image from cred-broker/service (base image pinned by digest).
 #   5. Writes a Quadlet unit, opens 8787/tcp on tailscale0 only, starts it and
 #      health-checks it.
@@ -54,14 +52,11 @@ CRED_BROKER_IMAGE_REPO="localhost/cred-broker"
 TOKEN_REVEAL_FILE="/root/broker-client-tokens.txt"
 
 # Secret names. Keep in sync with SECRET_FILES in service/src/config.ts.
-SECRET_ANTHROPIC="anthropic_api_key"
 SECRET_TAVILY="tavily_api_key"
 SECRET_GOOGLE="google_service_account"
-SECRET_ANTHROPIC_CLIENT="anthropic_client_token"
 SECRET_MCP_CLIENT="mcp_client_token"
 ALL_SECRETS=(
-    "$SECRET_ANTHROPIC" "$SECRET_TAVILY" "$SECRET_GOOGLE"
-    "$SECRET_ANTHROPIC_CLIENT" "$SECRET_MCP_CLIENT"
+    "$SECRET_TAVILY" "$SECRET_GOOGLE" "$SECRET_MCP_CLIENT"
 )
 
 # The node image's unprivileged user. UserNS=keep-id maps the host 'broker'
@@ -88,20 +83,20 @@ Usage:
         --calendar <label>:<read|write>:<calendar-id> [--calendar ...] \
         [--google-key <path>]
   sudo ./cred-broker/setup_cred_broker.sh update
-  sudo ./cred-broker/setup_cred_broker.sh rotate <anthropic|tavily|google|client-tokens> \
+  sudo ./cred-broker/setup_cred_broker.sh rotate <tavily|google|client-tokens> \
         [--google-key <path>]
   sudo ./cred-broker/setup_cred_broker.sh acl
   sudo ./cred-broker/setup_cred_broker.sh --help
 
 Subcommands:
   setup     Install or re-apply the broker. Safe to re-run: existing secrets
-            and client tokens are kept; --timezone/--calendar rewrite
+            and the client token are kept; --timezone/--calendar rewrite
             /etc/broker/broker.json only when given.
   update    Rebuild the image from this checkout (git pull first), restart,
             health-check, and roll back to the previous image on failure.
             Also re-binds the port if this machine's Tailscale IP changed.
-  rotate    Replace one credential and restart. 'client-tokens' generates new
-            OpenClaw client tokens; re-run setup_openclaw.sh afterwards.
+  rotate    Replace one credential and restart. 'client-tokens' generates a new
+            MCP token. Enter it with setup_openclaw.sh cred-broker-tokens.
   acl       Print the Tailscale ACL snippet that limits who can reach the broker.
 
 Options:
@@ -119,7 +114,7 @@ Examples:
       --calendar family:write:abc123@group.calendar.google.com \
       --calendar alex:read:alex@gmail.com --calendar sam:read:sam@gmail.com \
       --google-key ~/openclaw-broker-sa.json
-  sudo ./cred-broker/setup_cred_broker.sh rotate anthropic
+  sudo ./cred-broker/setup_cred_broker.sh rotate tavily
 EOF
 }
 
@@ -222,11 +217,9 @@ random_token() {
     openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n'
 }
 
-generate_client_tokens() {
-    local anthropic_token mcp_token
-    anthropic_token=$(random_token)
+generate_mcp_token() {
+    local mcp_token
     mcp_token=$(random_token)
-    printf '%s' "$anthropic_token" | secret_store "$SECRET_ANTHROPIC_CLIENT"
     printf '%s' "$mcp_token" | secret_store "$SECRET_MCP_CLIENT"
 
     local ts_ip
@@ -234,16 +227,15 @@ generate_client_tokens() {
     (
         umask 077
         cat >"$TOKEN_REVEAL_FILE" <<EOF
-Broker client tokens — generated $(date)
-Paste these into setup_openclaw.sh's hidden prompts, then delete this file:
+Broker MCP client token (generated $(date))
+Paste the token into the hidden prompt in setup_openclaw.sh. Then delete this file:
   sudo rm $TOKEN_REVEAL_FILE
 
 Broker URL:              http://$ts_ip:$CRED_BROKER_PORT
-Anthropic client token:  $anthropic_token
 MCP client token:        $mcp_token
 EOF
     )
-    success "Client tokens generated; reveal file: $TOKEN_REVEAL_FILE (root-only)"
+    success "MCP client token generated. Reveal file: $TOKEN_REVEAL_FILE (root-only)"
 }
 
 # ── Step 1: Config ────────────────────────────────────────────────────────────
@@ -276,7 +268,6 @@ write_config() {
         port: $port,
         timezone: $tz,
         calendars: $cals,
-        anthropic: { allowedModels: ["claude-sonnet-*", "claude-haiku-*"] },
         limits: { calendarWritesPerHour: 30, searchesPerHour: 60 }
     }' >"$tmp"
     # Root-owned so a compromised container (running as broker) can't loosen
@@ -290,12 +281,6 @@ write_config() {
 
 ensure_secrets() {
     local google_key="$1"
-
-    if secret_exists "$SECRET_ANTHROPIC"; then
-        info "Secret $SECRET_ANTHROPIC exists — keeping it (use 'rotate anthropic' to change)"
-    else
-        prompt_secret "$SECRET_ANTHROPIC" "Anthropic API key (input hidden)" "sk-ant-"
-    fi
 
     if secret_exists "$SECRET_TAVILY"; then
         info "Secret $SECRET_TAVILY exists — keeping it (use 'rotate tavily' to change)"
@@ -311,10 +296,10 @@ ensure_secrets() {
         error "No Google service-account key stored yet. Pass --google-key <path>."
     fi
 
-    if secret_exists "$SECRET_ANTHROPIC_CLIENT" && secret_exists "$SECRET_MCP_CLIENT"; then
-        info "Client tokens exist — keeping them (use 'rotate client-tokens' to change)"
+    if secret_exists "$SECRET_MCP_CLIENT"; then
+        info "Keeping the MCP client token. To replace it, run 'rotate client-tokens'."
     else
-        generate_client_tokens
+        generate_mcp_token
     fi
 }
 
@@ -369,7 +354,7 @@ write_quadlet() {
 #       journalctl --user-unit broker -f
 
 [Unit]
-Description=Household credential broker (MCP + Anthropic pass-through)
+Description=Household credential broker (MCP)
 # Keep retrying: at boot the Tailscale IP may not exist yet, so the first
 # bind can fail.
 StartLimitIntervalSec=0
@@ -383,7 +368,7 @@ Pull=never
 UserNS=keep-id:uid=$CONTAINER_UID,gid=$CONTAINER_UID
 Volume=$CRED_BROKER_CONF:/etc/broker/broker.json:ro
 ${secret_lines}# Tailscale interface only. Who may connect is decided by the tailnet ACL
-# ('setup_cred_broker.sh acl') plus the client tokens. The IP is fixed when
+# ('setup_cred_broker.sh acl') plus the MCP client token. The IP is fixed when
 # this file is written: if this machine's Tailscale IP ever changes, the
 # bind fails and the unit keeps restarting. 'setup_cred_broker.sh update'
 # notices and rewrites it.
@@ -536,7 +521,7 @@ cmd_setup() {
     warn "   write calendars: 'Make changes to events'; read: 'See all event details'"
     warn "2. Restrict who can reach the broker: sudo $0 acl"
     if [[ -f "$TOKEN_REVEAL_FILE" ]]; then
-        warn "3. Copy the client tokens to the OpenClaw droplet's setup prompts:"
+        warn "3. Copy the MCP client token to the OpenClaw droplet's setup prompt:"
         warn "     sudo cat $TOKEN_REVEAL_FILE   # then: sudo rm $TOKEN_REVEAL_FILE"
     fi
     echo ""
@@ -547,7 +532,8 @@ cmd_update() {
     preflight
     [[ -f "$QUADLET_FILE" ]] || error "Broker isn't set up yet; run 'setup' first."
 
-    local current new ts_ip current_ip
+    local current new ts_ip current_ip previous_quadlet
+    previous_quadlet=$(run_as_user "$CRED_BROKER_USER" cat "$QUADLET_FILE")
     current=$(quadlet_image)
     current_ip=$(quadlet_ip)
     ts_ip=$(tailscale_ip)
@@ -574,10 +560,15 @@ cmd_update() {
     fi
 
     warn "Update failed — rolling back to $current"
-    write_quadlet "$current" "$ts_ip"
-    reload_and_restart || true
-    show_logs_hint
-    error "Update aborted; rolled back."
+    # Restore the original mounts as well as the image. Older images still
+    # need the old secrets, which the update does not delete.
+    printf '%s\n' "$previous_quadlet" \
+        | run_as_user "$CRED_BROKER_USER" tee "$QUADLET_FILE" >/dev/null
+    if ! reload_and_restart || ! wait_for_healthy "$current_ip"; then
+        show_logs_hint
+        error "Update failed. Could not restart the previous broker on $current_ip."
+    fi
+    error "Update failed. Restored the previous broker."
 }
 
 cmd_rotate() {
@@ -596,18 +587,17 @@ cmd_rotate() {
 
     preflight
     case "$what" in
-        anthropic) prompt_secret "$SECRET_ANTHROPIC" "New Anthropic API key (input hidden)" "sk-ant-" ;;
         tavily) prompt_secret "$SECRET_TAVILY" "New Tavily API key (input hidden)" "tvly-" ;;
         google)
             [[ -n "$google_key" ]] || error "rotate google needs --google-key <path>"
             import_google_key "$google_key"
             ;;
         client-tokens)
-            generate_client_tokens
-            warn "OpenClaw can't reach the broker until it has the new tokens:"
+            generate_mcp_token
+            warn "OpenClaw can't reach the broker until it has the new MCP client token:"
             warn "  on the OpenClaw droplet: sudo ./openclaw/setup_openclaw.sh cred-broker-tokens"
             ;;
-        *) error "rotate needs one of: anthropic, tavily, google, client-tokens" ;;
+        *) error "rotate needs one of: tavily, google, client-tokens" ;;
     esac
 
     # Mounted secrets are copied when the container is created, so restart.

@@ -11,8 +11,18 @@ test("parseConfig fills defaults", () => {
         calendars: [{ label: "family", id: "x@group.calendar.google.com", access: "write" }],
     });
     assert.equal(cfg.port, 8787);
-    assert.deepEqual(cfg.anthropic.allowedModels, ["claude-sonnet-*", "claude-haiku-*"]);
     assert.equal(cfg.limits.calendarWritesPerHour, 30);
+});
+
+test("parseConfig keeps calendar settings from an older broker config", () => {
+    const calendars = [{ label: "family", id: "family-id", access: "write" }];
+    const cfg = parseConfig({
+        timezone: "UTC",
+        calendars,
+        anthropic: { allowedModels: ["claude-sonnet-*"] },
+    });
+    assert.deepEqual(cfg.calendars, calendars);
+    assert.equal(Object.hasOwn(cfg, "anthropic"), false);
 });
 
 test("parseConfig rejects bad zones, labels and duplicates", () => {
@@ -26,14 +36,12 @@ test("parseConfig rejects bad zones, labels and duplicates", () => {
 function secretsDir(overrides: Partial<Record<keyof typeof SECRET_FILES, string>> = {}): string {
     const dir = mkdtempSync(join(tmpdir(), "broker-secrets-"));
     const values: Record<keyof typeof SECRET_FILES, string> = {
-        anthropicApiKey: "sk-ant-x",
         tavilyApiKey: "tvly-x",
         googleServiceAccount: JSON.stringify({
             type: "service_account",
             client_email: "sa@p.iam.gserviceaccount.com",
             private_key: "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n",
         }),
-        anthropicClientToken: "a".repeat(43),
         mcpClientToken: "b".repeat(43),
         ...overrides,
     };
@@ -45,13 +53,12 @@ function secretsDir(overrides: Partial<Record<keyof typeof SECRET_FILES, string>
 
 test("loadSecrets reads and validates the secret files", () => {
     const secrets = loadSecrets(secretsDir());
-    assert.equal(secrets.anthropicApiKey, "sk-ant-x");
+    assert.equal(secrets.mcpClientToken, "b".repeat(43));
     assert.equal(secrets.googleServiceAccount.client_email, "sa@p.iam.gserviceaccount.com");
 });
 
-test("loadSecrets rejects weak or reused tokens and non-service-account keys", () => {
+test("loadSecrets rejects weak tokens and non-service-account keys", () => {
     assert.throws(() => loadSecrets(secretsDir({ mcpClientToken: "short" })), /too short/);
-    assert.throws(() => loadSecrets(secretsDir({ mcpClientToken: "a".repeat(43) })), /differ/);
     assert.throws(
         () => loadSecrets(secretsDir({ googleServiceAccount: '{"type":"authorized_user"}' })),
         /service-account/,

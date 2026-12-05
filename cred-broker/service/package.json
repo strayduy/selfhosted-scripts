@@ -2,7 +2,7 @@
   "name": "cred-broker",
   "version": "0.1.0",
   "private": true,
-  "description": "Credential broker for OpenClaw: a narrow Google Calendar + web search MCP server and an allowlisted Anthropic pass-through.",
+  "description": "Credential broker for OpenClaw: a narrow Google Calendar + web search MCP server.",
   "type": "module",
   "license": "UNLICENSED",
   "engines": {

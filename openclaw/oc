@@ -5,6 +5,7 @@
 #
 # Usage: sudo ./openclaw/oc <openclaw args...>
 #   sudo ./openclaw/oc status
+#   sudo ./openclaw/oc models auth list --provider openai
 #   sudo ./openclaw/oc devices list
 #   sudo ./openclaw/oc devices approve <request-id>
 #   sudo ./openclaw/oc channels status --probe
@@ -15,8 +16,8 @@
 #   - openclaw/setup_openclaw.sh setup has run and the Gateway is running.
 #
 # Config changes made here are fine for things setup doesn't manage (agents,
-# automations, ...). The managed baseline (gateway auth, provider, MCP, tool
-# policy, Telegram allowlists) is restored on the next `setup` run; change
+# automations, ...). The managed baseline (gateway auth, model choice and auth
+# order, MCP, tool policy, Telegram allowlists) is restored on the next `setup` run; change
 # those through setup_openclaw.sh flags instead.
 
 set -euo pipefail

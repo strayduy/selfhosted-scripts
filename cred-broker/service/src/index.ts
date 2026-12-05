@@ -28,26 +28,15 @@ function main(): void {
             writeLimiter: new RateLimiter(config.limits.calendarWritesPerHour, HOUR_MS),
             searchLimiter: new RateLimiter(config.limits.searchesPerHour, HOUR_MS),
         },
-        anthropic: {
-            upstream: config.anthropic.upstream,
-            apiKey: secrets.anthropicApiKey,
-            allowedModels: config.anthropic.allowedModels,
-            allowedBetas: config.anthropic.allowedBetas,
-            maxRequestBytes: config.anthropic.maxRequestBytes,
-        },
-        anthropicClientToken: secrets.anthropicClientToken,
         mcpClientToken: secrets.mcpClientToken,
     });
 
-    // Long model streams can take minutes; don't let Node cut them off.
-    server.requestTimeout = 0;
     server.headersTimeout = 30_000;
 
     server.listen(config.port, "0.0.0.0", () => {
         log("startup", {
             port: config.port,
             calendars: config.calendars.map((c) => `${c.label}:${c.access}`).join(","),
-            models: config.anthropic.allowedModels.join(","),
             serviceAccount: secrets.googleServiceAccount.client_email,
         });
     });

@@ -19,7 +19,7 @@ selfhosted-scripts/
 │   └── setup_vaultwarden.sh       # Deploy Vaultwarden behind Tailscale TLS
 ├── cred-broker/
 │   ├── setup_cred_broker.sh       # Credential broker for OpenClaw (keys live here)
-│   └── service/                   # TypeScript MCP server + Anthropic pass-through
+│   └── service/                   # TypeScript MCP server for calendar and search
 ├── openclaw/
 │   ├── setup_openclaw.sh          # OpenClaw Gateway behind Tailscale Serve
 │   ├── oc                         # Run `openclaw` CLI commands in the container
@@ -168,13 +168,14 @@ re-push of that tag can't change what runs.
 
 A household [OpenClaw](https://docs.openclaw.ai) assistant on Telegram (shared
 Google calendar, to-do lists, meal planning, daily digests), split across two
-droplets so the OpenClaw droplet holds no API keys:
+droplets:
 
-- **Broker** (1 GB): one rootless container with the Anthropic, Tavily and Google
-  service-account credentials. Exposes a narrow MCP server (calendar tools with
-  no attendees, `sendUpdates=none`, a write rate limit; web search) and an
-  allowlisted Anthropic Messages pass-through, on its Tailscale IP only. The
-  source is in `cred-broker/service/` (TypeScript).
+- **Broker** (1 GB): a rootless container with the Tavily and Google
+  service-account credentials. Its MCP server exposes calendar and search
+  tools on its Tailscale IP only. The source is in `cred-broker/service/`.
+- **Model access:** OpenClaw connects directly to OpenAI with a ChatGPT/Codex
+  subscription. OpenClaw stores the OAuth credentials on its droplet. The
+  broker does not handle model requests.
 - **OpenClaw** (2 GB): the Gateway in rootless Podman on `127.0.0.1`, published
   over HTTPS by host-managed `tailscale serve`. `setup` owns a restrictive
   baseline: no shell, built-in web or browser tools; workspace-only file tools;
@@ -185,6 +186,7 @@ Usage: sudo ./cred-broker/setup_cred_broker.sh setup --timezone <tz> --calendar 
        sudo ./cred-broker/setup_cred_broker.sh update | rotate <what> | acl
        sudo ./openclaw/setup_openclaw.sh setup --cred-broker-url <url> --telegram-owner <id> [--telegram-user <id>] [--telegram-group <id>]
        sudo ./openclaw/setup_openclaw.sh update [<version>] | backup | cred-broker-tokens | telegram-token
+       sudo ./openclaw/oc models auth login --provider openai --device-code --profile-id openai:codex-subscription
        sudo ./openclaw/oc <openclaw args>
 ```
 

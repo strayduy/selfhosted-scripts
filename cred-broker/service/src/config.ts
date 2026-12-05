@@ -1,14 +1,12 @@
 // Broker configuration (non-secret, broker.json) and secrets (one file each).
 //
-// Non-secret settings live in a JSON file so changing the calendar list or the
-// model allowlist is a config edit, not a secret rotation. Secrets are mounted
-// by Podman as files under /run/secrets (never environment variables, so they
-// don't show up in `podman inspect`, /proc/*/environ or child processes).
+// Non-secret settings such as the calendar list live in a JSON file.
+// Podman mounts secrets as files under /run/secrets, not as environment
+// variables. They do not appear in process environments or podman inspect.
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { DEFAULT_ALLOWED_BETAS } from "./anthropic.ts";
 
 const calendarSchema = z.object({
     // Short, stable handle the agent uses instead of the raw calendar ID
@@ -24,27 +22,6 @@ export const configSchema = z
         port: z.number().int().min(1).max(65535).default(8787),
         timezone: z.string().refine(isValidTimeZone, "unknown IANA time zone"),
         calendars: z.array(calendarSchema).min(1),
-        anthropic: z
-            .object({
-                upstream: z.url().default("https://api.anthropic.com"),
-                // Shell-style globs matched against the request's `model`.
-                allowedModels: z
-                    .array(z.string().min(1))
-                    .min(1)
-                    .default(["claude-sonnet-*", "claude-haiku-*"]),
-                // Exact `anthropic-beta` flags passed through; others are
-                // dropped. Only add flags that don't make Anthropic fetch or
-                // run anything (see anthropic.ts).
-                allowedBetas: z
-                    .array(z.string().regex(/^[a-z0-9-]+$/))
-                    .default([...DEFAULT_ALLOWED_BETAS]),
-                maxRequestBytes: z
-                    .number()
-                    .int()
-                    .positive()
-                    .default(20 * 1024 * 1024),
-            })
-            .prefault({}),
         search: z
             .object({
                 upstream: z.url().default("https://api.tavily.com"),
@@ -76,10 +53,8 @@ export type Config = z.infer<typeof configSchema>;
 export type CalendarConfig = z.infer<typeof calendarSchema>;
 
 export interface Secrets {
-    anthropicApiKey: string;
     tavilyApiKey: string;
     googleServiceAccount: ServiceAccountKey;
-    anthropicClientToken: string;
     mcpClientToken: string;
 }
 
@@ -92,10 +67,8 @@ export type ServiceAccountKey = z.infer<typeof serviceAccountSchema>;
 
 // File names under the secrets directory. Keep in sync with setup_cred_broker.sh.
 export const SECRET_FILES = {
-    anthropicApiKey: "anthropic_api_key",
     tavilyApiKey: "tavily_api_key",
     googleServiceAccount: "google_service_account",
-    anthropicClientToken: "anthropic_client_token",
     mcpClientToken: "mcp_client_token",
 } as const;
 
@@ -152,22 +125,13 @@ export function loadSecrets(dir: string): Secrets {
     }
 
     const secrets: Secrets = {
-        anthropicApiKey: readSecret(dir, SECRET_FILES.anthropicApiKey),
         tavilyApiKey: readSecret(dir, SECRET_FILES.tavilyApiKey),
         googleServiceAccount: sa.data,
-        anthropicClientToken: readSecret(dir, SECRET_FILES.anthropicClientToken),
         mcpClientToken: readSecret(dir, SECRET_FILES.mcpClientToken),
     };
-    // Tokens are compared in constant time, but a short token is guessable
-    // regardless. setup_cred_broker.sh generates 32 random bytes.
-    for (const [name, token] of [
-        ["anthropic_client_token", secrets.anthropicClientToken],
-        ["mcp_client_token", secrets.mcpClientToken],
-    ] as const) {
-        if (token.length < 32) throw new Error(`${name} is too short (< 32 chars)`);
-    }
-    if (secrets.anthropicClientToken === secrets.mcpClientToken) {
-        throw new Error("anthropic and MCP client tokens must differ");
+    // setup_cred_broker.sh generates 32 random bytes.
+    if (secrets.mcpClientToken.length < 32) {
+        throw new Error("mcp_client_token is too short (< 32 chars)");
     }
     return secrets;
 }

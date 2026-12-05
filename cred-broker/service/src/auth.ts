@@ -16,11 +16,3 @@ export function bearerToken(headers: IncomingHttpHeaders): string | undefined {
     const match = /^Bearer\s+(\S+)\s*$/i.exec(value);
     return match?.[1];
 }
-
-// The Anthropic SDK sends its API key as `x-api-key`; some clients use a
-// bearer token instead. Accept either.
-export function anthropicClientToken(headers: IncomingHttpHeaders): string | undefined {
-    const apiKey = headers["x-api-key"];
-    if (typeof apiKey === "string" && apiKey !== "") return apiKey;
-    return bearerToken(headers);
-}

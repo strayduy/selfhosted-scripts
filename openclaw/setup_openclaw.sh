@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 #
 # Deploy an OpenClaw Gateway in rootless Podman, reachable only over the tailnet
-# (host-managed `tailscale serve`), with model + calendar + search access going
-# through the household credential broker (cred-broker/setup_cred_broker.sh).
+# (host-managed `tailscale serve`). OpenClaw uses Codex subscription login for
+# model calls and the household credential broker for calendar and search.
 #
 # Usage:
 #   sudo ./openclaw/setup_openclaw.sh setup --cred-broker-url <url> --telegram-owner <id>
 #       [--telegram-user <id>]... [--telegram-group <chat-id>]...
-#       [--model <provider/model>] [--utility-model <provider/model>]
+#       [--model openai/<model>] [--utility-model openai/<model>]
 #   sudo ./openclaw/setup_openclaw.sh update [<version>|<image>] [--no-backup]
 #   sudo ./openclaw/setup_openclaw.sh backup
 #   sudo ./openclaw/setup_openclaw.sh cred-broker-tokens
@@ -19,18 +19,18 @@
 #     for the tailnet (Tailscale admin console → DNS).
 #   - An 'openclaw' rootless-Podman account exists:
 #       sudo ./server/setup_rootless_podman.sh openclaw
-#   - The broker is running and its client tokens are at hand
+#   - The broker is running and its MCP client token is at hand
 #     (sudo cat /root/broker-client-tokens.txt on the broker droplet).
-#   - A Telegram bot token from @BotFather.
+#   - A Telegram bot token from @BotFather and a ChatGPT subscription with Codex access.
 #
 # What `setup` does:
 #   1. Saves settings to /etc/openclaw/setup.conf so re-runs need no flags.
-#   2. Writes ~openclaw/.openclaw/.env (Gateway token, broker client tokens,
+#   2. Writes ~openclaw/.openclaw/.env (Gateway token, broker MCP client token,
 #      Telegram bot token), prompting with hidden input for missing secrets.
 #   3. Pulls the pinned OpenClaw image and writes a Quadlet unit that publishes
 #      the Gateway on 127.0.0.1:18789 only.
-#   4. Applies the managed config baseline (gateway auth, broker provider +
-#      MCP server, restrictive tool policy, Telegram allowlists). Re-running
+#   4. Applies the managed config baseline (gateway auth, OpenAI models,
+#      broker MCP server, restrictive tool policy, Telegram allowlists). Re-running
 #      setup restores it if anything drifted.
 #   5. Starts the Gateway, health-checks it, and points `tailscale serve`
 #      (HTTPS on the MagicDNS name) at it.
@@ -89,10 +89,9 @@ OC_CONTAINER_UID=1000
 OC_CONTAINER_GID=1000
 OC_USERNS="keep-id:uid=$OC_CONTAINER_UID,gid=$OC_CONTAINER_GID"
 
-# Model ids are passed through the broker's allowlist (claude-sonnet-*,
-# claude-haiku-*). Check what the pinned release knows with: oc models list
-OC_DEFAULT_MODEL="anthropic/claude-sonnet-4-6"
-OC_DEFAULT_UTILITY_MODEL="anthropic/claude-haiku-4-5"
+# Default model for the Codex subscription.
+OC_DEFAULT_MODEL="openai/gpt-6.2-sol"
+OC_OAUTH_PROFILE="openai:codex-subscription"
 
 # Proxies whose X-Forwarded-For the Gateway trusts. `tailscale serve` connects
 # to 127.0.0.1:18789 on the host; rootless Podman 4.9 (slirp4netns +
@@ -155,8 +154,7 @@ Subcommands:
                    /root/openclaw-backups (run by cron; 14 days kept,
                    including the pre-update state snapshots).
   cred-broker-tokens
-                   Re-enter the broker client tokens (after 'rotate
-                   client-tokens' on the broker).
+                   Re-enter the broker MCP client token after rotation.
   telegram-token   Re-enter the Telegram bot token.
 
 Setup options (required on first run, remembered afterwards):
@@ -167,15 +165,19 @@ Setup options (required on first run, remembered afterwards):
   --telegram-group <chat-id>  Allowed group chat id, e.g. -1001234567890
                               (repeatable). The bot answers every message
                               there without an @mention.
-  --model <provider/model>    Chat model (default: anthropic/claude-sonnet-4-6).
-  --utility-model <p/m>       Cheap model for titles/recaps
-                              (default: anthropic/claude-haiku-4-5).
+  --model openai/<model>      Chat model (default: openai/gpt-6.2-sol).
+  --utility-model openai/<model>
+                              Model for titles and recaps (default: chat model).
 
 Examples:
   sudo ./openclaw/setup_openclaw.sh setup --cred-broker-url http://100.64.0.7:8787 \
       --telegram-owner 111111111 --telegram-user 222222222
   # later, once the bot is in the family group:
   sudo ./openclaw/setup_openclaw.sh setup --telegram-group -1001234567890
+
+Sign in after setup:
+  sudo ./openclaw/oc models auth login --provider openai --device-code \
+      --profile-id openai:codex-subscription
 
 Admin commands inside the container: ./openclaw/oc <openclaw args>
 EOF
@@ -239,8 +241,9 @@ load_settings() {
             TELEGRAM_OWNER) TELEGRAM_OWNER="$value" ;;
             TELEGRAM_USERS) TELEGRAM_USERS="$value" ;;
             TELEGRAM_GROUPS) TELEGRAM_GROUPS="$value" ;;
-            MODEL) MODEL="$value" ;;
-            UTILITY_MODEL) UTILITY_MODEL="$value" ;;
+            # Ignore the old provider's saved model IDs on the first run after migration.
+            MODEL) [[ "$value" != anthropic/* ]] && MODEL="$value" ;;
+            UTILITY_MODEL) [[ "$value" != anthropic/* ]] && UTILITY_MODEL="$value" ;;
         esac
     done <"$SETUP_CONF"
 }
@@ -276,9 +279,10 @@ validate_settings() {
     for id in "${ids[@]}"; do
         [[ "$id" =~ ^-[0-9]{5,20}$ ]] || error "Invalid --telegram-group '$id' (negative chat id)."
     done
-    [[ "$MODEL" =~ ^[a-z0-9-]+/[A-Za-z0-9._:-]+$ ]] || error "Invalid --model '$MODEL'."
-    [[ "$UTILITY_MODEL" =~ ^[a-z0-9-]+/[A-Za-z0-9._:-]+$ ]] \
-        || error "Invalid --utility-model '$UTILITY_MODEL'."
+    [[ "$MODEL" =~ ^openai/[A-Za-z0-9._:-]+$ ]] \
+        || error "Invalid --model '$MODEL'. Use openai/<model>."
+    [[ "$UTILITY_MODEL" =~ ^openai/[A-Za-z0-9._:-]+$ ]] \
+        || error "Invalid --utility-model '$UTILITY_MODEL'. Use openai/<model>."
 }
 
 # Append <value> to a comma-separated list unless already present.
@@ -295,7 +299,7 @@ csv_add() {
 
 # Print the .env file, read as the openclaw user. It lives in the
 # container-writable state dir, so it may be a planted symlink; read as root,
-# a link to e.g. /etc/shadow would be copied into the new .env by env_set.
+# a link to e.g. /etc/shadow would be copied into the new .env by env_update.
 env_read() {
     run_as_user "$OC_USER" cat "$OC_ENV_FILE" 2>/dev/null || true
 }
@@ -306,15 +310,17 @@ env_get() {
     printf '%s' "${line#*=}"
 }
 
-# Set KEY=VALUE in the .env file, keeping other lines. Root writes a temp file
+# Set KEY=VALUE, or remove KEY if no value is passed. Root writes a temp file
 # and installs it as openclaw:openclaw 0600 (the Gateway reads it via
 # EnvironmentFile=; the agent's file tools are workspace-only). `install`
 # replaces a symlink at the destination rather than writing through it.
-env_set() {
-    local key="$1" value="$2" tmp
+env_update() {
+    local key="$1" tmp
     tmp=$(mktemp)
     env_read | grep -v "^${key}=" >"$tmp" || true
-    printf '%s=%s\n' "$key" "$value" >>"$tmp"
+    if [[ $# -eq 2 ]]; then
+        printf '%s=%s\n' "$key" "$2" >>"$tmp"
+    fi
     install -m 600 -o "$OC_USER" -g "$OC_USER" "$tmp" "$OC_ENV_FILE"
     rm -f "$tmp"
 }
@@ -326,14 +332,13 @@ prompt_env() {
     read -rsp "$prompt: " value </dev/tty || true
     echo >/dev/tty
     [[ "$value" =~ $regex ]] || error "That doesn't look like a valid value for $key."
-    env_set "$key" "$value"
+    env_update "$key" "$value"
     success "Saved $key"
 }
 
 prompt_cred_broker_tokens() {
-    info "Broker client tokens are in /root/broker-client-tokens.txt on the broker droplet."
+    info "Find the MCP token in /root/broker-client-tokens.txt on the broker droplet."
     local token_re='^[A-Za-z0-9_-]{32,}$'
-    prompt_env CRED_BROKER_ANTHROPIC_TOKEN "Broker Anthropic client token (hidden)" "$token_re"
     prompt_env CRED_BROKER_MCP_TOKEN "Broker MCP client token (hidden)" "$token_re"
 }
 
@@ -348,7 +353,7 @@ ensure_env() {
     if [[ -z "$(env_get OPENCLAW_GATEWAY_TOKEN)" ]]; then
         local token
         token=$(openssl rand -hex 32)
-        env_set OPENCLAW_GATEWAY_TOKEN "$token"
+        env_update OPENCLAW_GATEWAY_TOKEN "$token"
         (
             umask 077
             cat >"$TOKEN_REVEAL_FILE" <<EOF
@@ -365,11 +370,10 @@ EOF
         info "Gateway token exists — keeping it"
     fi
 
-    if [[ -z "$(env_get CRED_BROKER_ANTHROPIC_TOKEN)" \
-            || -z "$(env_get CRED_BROKER_MCP_TOKEN)" ]]; then
+    if [[ -z "$(env_get CRED_BROKER_MCP_TOKEN)" ]]; then
         prompt_cred_broker_tokens
     else
-        info "Broker client tokens exist — keeping them (change: cred-broker-tokens)"
+        info "Keeping the broker MCP client token. To replace it, run 'cred-broker-tokens'."
     fi
 
     if [[ -z "$(env_get TELEGRAM_BOT_TOKEN)" ]]; then
@@ -526,6 +530,7 @@ config_patch() {
         --arg owner "$TELEGRAM_OWNER" \
         --arg model "$MODEL" \
         --arg utility "$UTILITY_MODEL" \
+        --arg oauthProfile "$OC_OAUTH_PROFILE" \
         --argjson users "$(json_array "${users[@]}")" \
         --argjson groups "$(json_array "${groups[@]}")" \
         --argjson proxies "$(json_array "${OC_TRUSTED_PROXIES[@]}")" \
@@ -554,22 +559,19 @@ config_patch() {
             terminal: { enabled: false }
         },
         session: { dmScope: "per-channel-peer" },
-        models: {
-            providers: {
-                # The built-in Anthropic provider, pointed at the broker. Its
-                # "API key" is the broker client token; the real key never
-                # reaches this droplet.
-                anthropic: {
-                    api: "anthropic-messages",
-                    baseUrl: ($broker + "/anthropic"),
-                    apiKey: "${CRED_BROKER_ANTHROPIC_TOKEN}"
-                }
-            }
-        },
+        # Null removes the old proxy and any custom OpenAI API endpoint.
+        models: { providers: { anthropic: null, openai: null } },
+        auth: { order: { openai: [$oauthProfile] } },
         agents: {
             defaults: {
-                model: { primary: $model },
-                utilityModel: $utility
+                model: { primary: $model, fallbacks: [] },
+                utilityModel: $utility,
+                # Keep the built-in runtime and its existing tool policy.
+                # The Codex subscription provides auth, not a shell.
+                models: {
+                    ($model): { agentRuntime: { id: "openclaw" } },
+                    ($utility): { agentRuntime: { id: "openclaw" } }
+                }
             }
         },
         mcp: {
@@ -797,7 +799,7 @@ cmd_setup() {
     [[ "$users_given" == true ]] && TELEGRAM_USERS="$new_users"
     [[ "$groups_given" == true ]] && TELEGRAM_GROUPS="$new_groups"
     MODEL="${MODEL:-$OC_DEFAULT_MODEL}"
-    UTILITY_MODEL="${UTILITY_MODEL:-$OC_DEFAULT_UTILITY_MODEL}"
+    UTILITY_MODEL="${UTILITY_MODEL:-$MODEL}"
     validate_settings
 
     local host
@@ -809,7 +811,7 @@ cmd_setup() {
     success "Saved $SETUP_CONF"
     if ! curl -sf --max-time 5 "$CRED_BROKER_URL/healthz" >/dev/null; then
         warn "Broker not reachable at $CRED_BROKER_URL/healthz (check the ACL and broker status)."
-        warn "Continuing; the agent won't have a model or tools until it is."
+        warn "Continuing. Calendar and search will not work until the broker is reachable."
     else
         success "Broker reachable at $CRED_BROKER_URL"
     fi
@@ -836,6 +838,10 @@ cmd_setup() {
         error "Config baseline not applied; the Gateway was restarted on its previous config" \
             "(with Telegram groups cleared). Fix the patch and re-run setup."
     fi
+    # Keep the old token until the patch succeeds so a rejected patch can roll back.
+    if env_read | grep '^CRED_BROKER_ANTHROPIC_TOKEN=' >/dev/null; then
+        env_update CRED_BROKER_ANTHROPIC_TOKEN
+    fi
 
     section "Step 5: Start"
     service_start || error "Could not start openclaw.service."
@@ -858,9 +864,12 @@ cmd_setup() {
     fi
     warn "2. Open https://$host/ from a tailnet device, paste the token, then approve"
     warn "   the browser:  sudo ./openclaw/oc devices list && sudo ./openclaw/oc devices approve <id>"
-    warn "3. Check the broker tools: sudo ./openclaw/oc mcp doctor broker --probe"
+    warn "3. If you have not signed in to Codex, run:"
+    warn "     sudo ./openclaw/oc models auth login --provider openai --device-code" \
+        "--profile-id $OC_OAUTH_PROFILE"
+    warn "4. Check the broker tools: sudo ./openclaw/oc mcp doctor broker --probe"
     if [[ -z "$TELEGRAM_GROUPS" ]]; then
-        warn "4. Add the bot to your family group (disable privacy mode in @BotFather"
+        warn "5. Add the bot to your family group (disable privacy mode in @BotFather"
         warn "   first: /setprivacy -> Disable), then re-run with --telegram-group <chat-id>."
     fi
     echo ""
